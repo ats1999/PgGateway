@@ -15,8 +15,11 @@ use crate::admin::{serve_admin_connection, AdminStore, ClientGuard, ClientRegist
 use crate::config::{GatewayConfig, PoolMode, UpstreamTarget};
 use crate::connection::{ClientConnection, ServerConnection, StartupIdentity};
 use crate::framed::FrameReader;
-use crate::pool::{Checkout, ConnectionState, PoolKey, PoolManager, PooledServerConnection};
+use crate::pool::{
+    Checkout, CheckoutError, ConnectionState, PoolKey, PoolManager, PooledServerConnection,
+};
 use crate::pool_config::ResolvedPoolSettings;
+use crate::read_routing::{ReadRouter, Route};
 use crate::statement_detector::{detect_transaction_status, TransactionStatus};
 
 /// How often idle connections are reaped and `min_pool_size` is topped up.
@@ -228,6 +231,9 @@ struct Session<'a> {
     upstream_database: String,
     /// Userlist password the client was checked against; every upstream login uses it.
     gateway_password: String,
+    /// The database has replicas: reads are routed to them (validation guarantees
+    /// transaction/statement mode).
+    has_replicas: bool,
     guard: ClientGuard,
 }
 
@@ -355,6 +361,7 @@ pub async fn serve_connection(
             .upstream_addr(&identity.database, target)
             .with_context(|| format!("resolve upstream for `{}`", identity.database))?,
         upstream_database: gateway.config.upstream_dbname(&identity.database)?,
+        has_replicas: !gateway.config.replicas(&identity.database)?.is_empty(),
         gateway_password,
         identity,
         guard,
@@ -364,6 +371,7 @@ pub async fn serve_connection(
     let login_deadline = session.limits.client_login_timeout.map(|d| started + d);
     let (mut client_read, mut client_write) = client.into_split();
     let mut client_frames = FrameReader::new();
+    let mut router = ReadRouter::default();
 
     let first = until(login_deadline, first_checkout(&mut client_write, &session)).await;
     let (upstream, mut checkout) = match first {
@@ -389,6 +397,8 @@ pub async fn serve_connection(
                 &mut checkout,
                 &session,
                 None,
+                &mut router,
+                UpstreamTarget::Primary,
             )
             .await?
         }
@@ -431,10 +441,17 @@ pub async fn serve_connection(
             }
         };
 
-        let (upstream, next) = match next_checkout(&session).await {
-            Ok(pair) => pair,
+        // Read/write split: only here, where the client holds no server connection and is
+        // outside a transaction, can its next piece of work go to a different instance.
+        let route = if session.has_replicas {
+            router.route(&pending)
+        } else {
+            Route::Primary
+        };
+        let (target, upstream, next) = match routed_checkout(&session, route).await {
+            Ok(checked_out) => checked_out,
             Err(error) => {
-                let code = if error.is::<crate::pool::CheckoutError>() {
+                let code = if error.is::<CheckoutError>() {
                     sqlstate::PROTOCOL_VIOLATION
                 } else {
                     sqlstate::CANNOT_CONNECT_NOW
@@ -452,6 +469,8 @@ pub async fn serve_connection(
             &mut checkout,
             &session,
             Some(pending),
+            &mut router,
+            target,
         )
         .await?;
     }
@@ -525,28 +544,78 @@ async fn first_checkout(
     }
 }
 
+/// Check out a connection for one leg of transaction/statement-mode work, on the instance
+/// `route` asks for. A read goes to the first replica that works; if none can be reached it
+/// falls back to the primary. Waiting too long (`query_wait_timeout`) is not "unreachable" and
+/// is returned as is.
+async fn routed_checkout(
+    session: &Session<'_>,
+    route: Route,
+) -> anyhow::Result<(UpstreamTarget, TcpStream, PooledServerConnection)> {
+    let target = match route {
+        Route::Primary => UpstreamTarget::Primary,
+        Route::Pinned(target) => target,
+        Route::Replica => {
+            let candidates = session
+                .gateway
+                .pools
+                .replica_candidates(&session.identity.user, &session.identity.database)
+                .await?;
+            for target in candidates {
+                match next_checkout(session, target).await {
+                    Ok((stream, conn)) => {
+                        trace!(event = "read_routed", user = %session.identity.user, %target);
+                        return Ok((target, stream, conn));
+                    }
+                    Err(error) if error.is::<CheckoutError>() => return Err(error),
+                    Err(error) => {
+                        warn!(
+                            user = %session.identity.user,
+                            database = %session.identity.database,
+                            %target,
+                            "read routing: replica unavailable, trying the next instance: {error:#}"
+                        );
+                    }
+                }
+            }
+            debug!(user = %session.identity.user, "read routing: no replica available, using the primary");
+            UpstreamTarget::Primary
+        }
+    };
+    let (stream, conn) = next_checkout(session, target).await?;
+    Ok((target, stream, conn))
+}
+
 /// Later upstreams in transaction/statement mode: the client is already logged in, so new
-/// connections use the gateway's own login.
+/// connections use the gateway's own login, with the settings of the target instance's pool.
 async fn next_checkout(
     session: &Session<'_>,
+    target: UpstreamTarget,
 ) -> anyhow::Result<(TcpStream, PooledServerConnection)> {
     session.guard.set_state(ClientState::Waiting);
-    match session.gateway.pools.checkout(&session.key).await? {
+    let key = PoolKey::for_target(
+        session.identity.user.clone(),
+        session.identity.database.clone(),
+        target,
+    );
+    match session.gateway.pools.checkout(&key).await? {
         Checkout::Idle(mut conn) => {
             let stream = conn.take_stream();
             Ok((stream, conn))
         }
         Checkout::Connect(slot) => {
-            match ServerConnection::connect_and_authenticate(
-                &session.upstream_addr,
+            let pool = slot.pool();
+            let limits = pool.limits();
+            let connected = ServerConnection::connect_and_authenticate(
+                pool.upstream(),
                 &session.identity.user,
-                &session.upstream_database,
+                pool.upstream_database(),
                 Some(&session.gateway_password),
-                session.limits.server_connect_timeout,
-                session.limits.connect_query.as_deref(),
+                limits.server_connect_timeout,
+                limits.connect_query.as_deref(),
             )
-            .await
-            {
+            .await;
+            match connected {
                 Ok((server, auth_flight)) => {
                     let mut conn = slot.attach(server.into_tcp(), auth_flight);
                     let stream = conn.take_stream();
@@ -572,6 +641,8 @@ async fn relay(
     checkout: &mut PooledServerConnection,
     session: &Session<'_>,
     pending: Option<Bytes>,
+    router: &mut ReadRouter,
+    target: UpstreamTarget,
 ) -> anyhow::Result<RelayOutcome> {
     let limits = &session.limits;
     let pool_mode = limits.pool_mode;
@@ -593,6 +664,7 @@ async fn relay(
             .await
             .context("forward to upstream")?;
         note_client_message(frame[0], &mut outstanding, &mut unsynced);
+        router.observe(&frame, target);
         client_sent = true;
     }
 
@@ -612,6 +684,7 @@ async fn relay(
                     Ok(Some(frame)) if frame[0] != b'X' => {
                         server_write.write_all(&frame).await.context("forward to upstream")?;
                         note_client_message(frame[0], &mut outstanding, &mut unsynced);
+                        router.observe(&frame, target);
                         client_sent = true;
                     }
                     // Terminate, EOF, or a broken client socket all end the session.

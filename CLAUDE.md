@@ -1,10 +1,11 @@
 # CLAUDE.md — PgGateway
 
-PostgreSQL-aware proxy (PgBouncer-style connection pooler, more planned: read/write split,
-replica load balancing, rate limiting, query blocking). Clients speak the Postgres wire protocol
-to the gateway; the gateway pools upstream connections to each database's primary.
-**Work in progress** — replicas are configured and pooled per instance, but reads are not routed
-to them yet.
+PostgreSQL-aware proxy (PgBouncer-style connection pooler with read/write split; more planned:
+rate limiting, query blocking). Clients speak the Postgres wire protocol to the gateway; the
+gateway pools upstream connections per instance (primary and each replica).
+**Work in progress.** If a database has replicas, read-only statements outside a transaction go
+to the replica with the fewest active queries (`read_routing.rs`); everything else goes to the
+primary. No read-after-write tracking; databases with replicas must use transaction/statement mode.
 
 ## Layout
 
@@ -18,6 +19,7 @@ crates/pg-gateway/src/
   config.rs                 HCL config model, validation, userlist, upstream lookup
   pool_config.rs            PoolSettings, layered merge, provenance (which layer won), resolved values
   statement_detector.rs     transaction/statement detection used by transaction & statement modes
+  read_routing.rs           read/write split: SQL classifier, prepared-statement pinning, replica order
   admin/                    virtual admin DB (`pg_gateway`): SQLite-backed store, SHOW → SELECT mapping, wire output
 docs/                       configuration.md, admin-console.md, pgbouncer-admin-comparison.md
 pg-gateway.example.hcl      annotated example config
@@ -90,6 +92,10 @@ HCL file from `PG_GATEWAY_CONFIG`. Reference: `docs/configuration.md`.
   connection released while still inside a transaction is closed, not pooled.
 - Reset runs only in session mode unless `server_reset_query_always = true`
   (`needs_server_reset`).
+- Read routing is decided only when a transaction/statement-mode client has no server connection
+  (`routed_checkout` in `gateway.rs`). Unknown → primary. Replica unreachable → next replica,
+  then primary. E2E replicas are independent Postgres instances with
+  `default_transaction_read_only = on` (`runner::run_with_replicas`), not streaming replicas.
 - Background maintenance runs every `MAINTENANCE_INTERVAL` (1s): idle timeout, `max_idle`,
   `min_pool_size` warm-up, login backoff (`server_login_retry`).
 - Admin console is a virtual database: `SHOW …` commands are mapped to SELECTs over an

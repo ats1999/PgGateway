@@ -199,6 +199,17 @@ impl GatewayConfig {
                 for user in cluster.configured_users() {
                     let merged = self.pool_settings_for(user.unwrap_or(""), name, target)?;
                     let label = format!("{name}/{target}/user:{}", user.unwrap_or("*"));
+                    // Replicas get reads only by switching instance between transactions; a
+                    // session-mode client keeps one server connection, so it can't use them.
+                    if !cluster.replicas.is_empty()
+                        && merged.pool_mode.unwrap_or_default() == PoolMode::Session
+                    {
+                        bail!(
+                            "`{label}`: database `{name}` has replicas, which need pool_mode \
+                             \"transaction\" or \"statement\" (session mode can't balance reads \
+                             across instances)"
+                        );
+                    }
                     if let (Some(max), Some(min)) = (merged.pool_size, merged.min_pool_size) {
                         if min > max {
                             bail!(

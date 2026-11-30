@@ -28,12 +28,15 @@ databases = {
     replicas = [{
       host = "127.0.0.1"
       port = 5433
-      # Overrides for pools on this replica (no read routing yet; see docs/configuration.md)
+      # Overrides for pools on this replica
       # pool_config = { pool_size = 30 }
     }]
 
     # pool_mode: "session" (default) | "transaction" | "statement"
     pool_config = {
+      # With replicas, pool_mode must be "transaction" or "statement": plain SELECTs outside a
+      # transaction go to the replica running the fewest active queries, everything else to
+      # the primary. See docs/configuration.md "Read/write split".
       pool_mode                   = "transaction"
       pool_size                   = 2      # max_connections is an alias
       max_idle                    = 1

@@ -26,6 +26,11 @@ impl GatewayClient {
         Ok(Self { client, task })
     }
 
+    /// The underlying `tokio-postgres` client, for the extended protocol (`query`, `prepare`).
+    pub fn inner(&self) -> &Client {
+        &self.client
+    }
+
     /// Run `sql` (simple protocol, so Postgres logs it verbatim as `statement: <sql>`).
     pub async fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let mut rows = Vec::new();

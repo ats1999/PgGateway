@@ -6,5 +6,6 @@ mod client_login_timeout;
 mod connection;
 mod limits;
 mod pool_mode;
+mod read_routing;
 mod server_queries;
 mod session_timeouts;

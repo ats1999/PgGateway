@@ -41,11 +41,11 @@ databases = {
 |-------|----------|-------------|
 | `dbname` | No | Actual database name on the primary and every replica (PgBouncer `dbname`). Clients connect with the logical name (the `databases` key); the gateway sends `dbname` upstream. Unset = the logical name. |
 | `primary` | Yes | `host`, `port`, optional nested `pool_config`. |
-| `replicas` | No | Same shape as `primary`. Each replica's `pool_config` applies to pools on that replica. Clients are not routed to replicas yet (no read routing), so today these pools are only visible in the admin `pool_config` table. |
+| `replicas` | No | Same shape as `primary`. Each replica's `pool_config` applies to pools on that replica. When a database has replicas, reads are routed to them ([Read/write split](#readwrite-split)) and its `pool_mode` must be `transaction` or `statement` at every layer (config error otherwise). |
 | `pool_config` | No | Settings for this logical database (every user, every instance). |
 | `userlist` | Yes (to connect) | The only users that may connect; an empty userlist admits nobody. Every entry **must** have a `password` (config error otherwise) and may set `pool_config`. pg-gateway only supports password authentication: every client login, first or later, is checked against this password (md5 challenge) before a pooled connection is handed over, and every upstream login (`min_pool_size` warm-up, new connections, transaction/statement re-checkout) uses it, answering cleartext, md5 or SCRAM-SHA-256 (trust needs none). Client passwords are never passed through to Postgres. |
 
-Client startup parameter **`database`** must match a key under `databases`. Traffic uses **`primary`** today.
+Client startup parameter **`database`** must match a key under `databases`. Traffic uses the **`primary`**, except reads routed to replicas.
 
 ## Config merge order
 
@@ -97,7 +97,51 @@ PgBouncer names, with `_seconds` on durations. Unset fields inherit from the pre
 ### Limitations
 
 - **Password authentication only.** Clients are checked with an md5 challenge (no SCRAM towards clients yet) and there is no TLS, so passwords cross the network unencrypted. No `auth_query`: every user and password lives in the userlist.
-- **No read routing:** replica pools resolve their own settings and appear in `SHOW POOL_CONFIG`, but clients always use the primary.
+
+## Read/write split
+
+There is nothing to turn on: if a database has `replicas`, reads are routed to them. Such a database must use `pool_mode` `transaction` or `statement` (for every user and instance); session mode is a config error, because a session-mode client keeps one server connection and can't be balanced. Every time a client needs a server connection, i.e. outside a transaction, the gateway looks at the first message of that work and sends it to a replica only if it is certainly read-only. Everything else goes to the primary. A misrouted write fails on a standby, while a misrouted read only costs primary capacity, so anything uncertain goes to the primary.
+
+**Goes to a replica:** one statement starting with `SELECT`, `WITH`, `VALUES` or `TABLE`, containing none of:
+
+- `INTO` (`SELECT … INTO` creates a table) or `INSERT` / `UPDATE` / `DELETE` / `MERGE` (this also catches data-modifying CTEs);
+- a row lock: `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`;
+- a call to a function with side effects or session state: `nextval`, `setval`, `currval`, `lastval`, `set_config`, `txid_current`, `pg_current_xact_id`, `pg_notify`, `pg_advisory_*`, `pg_try_advisory_*`, `pg_current_wal_*`, replication-slot and backend-control functions, `lo_*`, `dblink*`;
+- the hint `pg_gateway:primary` in a comment (see [Forcing a read to the primary](#forcing-a-read-to-the-primary)).
+
+**Goes to the primary:** everything else, including `BEGIN … COMMIT` as a whole (even `BEGIN READ ONLY`), `SET`, `SHOW`, `EXPLAIN`, DDL, `COPY`, several statements in one query, and anything the gateway can't parse with confidence.
+
+**Extended protocol:** a `Parse` is classified by its SQL. A named prepared statement is remembered with the instance it was prepared on, and a later `Bind` or `Describe` of it goes back there (named statements across transactions still depend on getting the same server connection, as in plain transaction pooling). Other messages go to the primary.
+
+**Choosing a replica** (not configurable): the replica running the **fewest active queries** right now, counting server connections in use on it across every user's pool of the database. On a tie, a replica where this client's pool has an idle connection (it's reused instead of opening one), then config order. Replicas in `server_login_retry` backoff are skipped. A full replica pool makes the client wait like any pool (`query_wait_timeout_seconds`); reads don't spill to the primary because of load.
+
+**Fallback:** if a replica can't be reached (connect or login fails), the read goes to the next replica, then to the primary. Set `server_login_retry_seconds` so an unreachable replica is skipped for a while instead of being retried on every read.
+
+### Forcing a read to the primary
+
+Put `pg_gateway:primary` in a SQL comment anywhere in the statement:
+
+```sql
+/* pg_gateway:primary */ SELECT balance FROM accounts WHERE id = 42;
+SELECT balance FROM accounts WHERE id = 42 /* pg_gateway:primary */;
+SELECT my_function_that_writes() -- pg_gateway:primary
+```
+
+- Block (`/* */`) or line (`--`) comment; other text may share the comment (`/* app=billing pg_gateway:primary */`).
+- Exact and case-sensitive: `PG_GATEWAY:PRIMARY` or `pg_gateway: primary` are not hints.
+- Only comments count: the same text in a string literal or quoted identifier is ignored.
+- Works with the simple and the extended protocol (the hint is part of the SQL a prepared statement is parsed from; its executions stay on the primary).
+- Prefer `/* */`: psql and some drivers or ORMs strip `--` comments or join lines.
+
+Use it to read your own write right away, for a `SELECT` that calls a function that writes, or for a read that must not see replica lag. An explicit transaction (`BEGIN; SELECT …; COMMIT`) also always runs on the primary.
+
+From an application: put the comment in the SQL string with any driver, or use the ORM's comment support, e.g. Rails `Account.where(id: 42).annotate("pg_gateway:primary")`, SQLAlchemy `select(Account).prefix_with("/* pg_gateway:primary */")`, or the raw-query API of Django, Prisma, TypeORM or Knex.
+
+**Caveats:**
+
+- **No read-your-writes.** The gateway doesn't track writes: a read right after a write can go to a replica that hasn't replayed it yet. If a query must see your own writes, run it inside a transaction or add the `pg_gateway:primary` hint.
+- Only the replica's pool settings (`pool_size`, `connect_query`, …) apply to replica connections, as for any pool. `max_db_connections` counts primary and replica connections together.
+- Replica pools appear in `SHOW POOLS` with target `replica[<i>]`.
 
 ## Example
 

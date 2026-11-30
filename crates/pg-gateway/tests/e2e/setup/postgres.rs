@@ -8,6 +8,11 @@ use super::pg_log::{self, LoggedStatement};
 /// Docker DNS name for Postgres on the shared test network (reachable from the gateway container).
 pub const POSTGRES_UPSTREAM_HOST: &str = "postgres";
 
+/// Docker DNS name of replica `index` (see [`TestPostgres::start_replica`]).
+pub fn replica_host(index: usize) -> String {
+    format!("replica{index}")
+}
+
 pub struct TestPostgres {
     _container: ContainerAsync<Postgres>,
     pub host: String,
@@ -22,9 +27,40 @@ pub struct TestPostgres {
 }
 
 impl TestPostgres {
+    /// The primary: hostname [`POSTGRES_UPSTREAM_HOST`] on the test's network.
     pub async fn start(test_id: String) -> anyhow::Result<Self> {
+        Self::start_instance(&test_id, POSTGRES_UPSTREAM_HOST, &[]).await
+    }
+
+    /// Replica `index`: hostname `replica<index>` on the test's network (start the primary
+    /// first; it creates the network).
+    ///
+    /// A real, independent Postgres server whose database has `default_transaction_read_only = on`,
+    /// so a write sent to it fails exactly as on a hot standby ("cannot execute … in a
+    /// read-only transaction"). It does not stream from the primary: tests create the tables
+    /// they read on each instance, and a row written on the primary is not visible here.
+    pub async fn start_replica(test_id: String, index: usize) -> anyhow::Result<Self> {
+        let hostname = replica_host(index);
+        let instance = Self::start_instance(&test_id, &hostname, &[]).await?;
+        // Not a server flag: the image's init scripts run with those and would fail to create
+        // the database. New sessions (all the gateway opens) pick this up immediately.
+        let (client, connection) =
+            tokio_postgres::connect(&instance.connection_string(), tokio_postgres::NoTls).await?;
+        let task = tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "ALTER DATABASE {} SET default_transaction_read_only = on",
+                instance.database
+            ))
+            .await?;
+        drop(client);
+        let _ = task.await;
+        Ok(instance)
+    }
+
+    async fn start_instance(test_id: &str, hostname: &str, extra_args: &[&str]) -> anyhow::Result<Self> {
         let network = format!("pg-gateway-network-{}", test_id);
-        let container_name = format!("pg-gateway-postgres-{}", test_id);
+        let container_name = format!("pg-gateway-{hostname}-{}", test_id);
         let username = "ats1999".to_string();
         let password = "badboy".to_string();
         let database = "pg_gateway_test".to_string();
@@ -35,10 +71,18 @@ impl TestPostgres {
             .with_password(&password)
             .with_network(network.clone())
             .with_container_name(container_name.clone())
-            .with_hostname(POSTGRES_UPSTREAM_HOST)
+            .with_hostname(hostname)
             // Every statement is logged with its backend pid (`log_line_prefix` = '%m [%p] '),
             // so tests can check which server connection ran what.
-            .with_cmd(["-c", "fsync=off", "-c", "log_statement=all"])
+            .with_cmd(
+                // `cluster_name` lets a client see which instance answered:
+                // `SELECT current_setting('cluster_name')`.
+                ["-c", "fsync=off", "-c", "log_statement=all", "-c", &format!("cluster_name={hostname}")]
+                    .into_iter()
+                    .map(str::to_string)
+                    .chain(extra_args.iter().map(|arg| arg.to_string()))
+                    .collect::<Vec<_>>(),
+            )
             .start()
             .await?;
 
@@ -53,7 +97,7 @@ impl TestPostgres {
             database,
             network,
             container_name,
-            upstream_host: POSTGRES_UPSTREAM_HOST.to_string(),
+            upstream_host: hostname.to_string(),
         })
     }
 
@@ -80,12 +124,13 @@ impl TestPostgres {
         Ok(pg_log::parse(&self.logs().await?))
     }
 
-    pub async fn dump_logs(&self, directory: &std::path::Path) -> anyhow::Result<()> {
+    /// Write this instance's logs as `<name>.stdout.log` / `<name>.stderr.log`.
+    pub async fn dump_logs(&self, directory: &std::path::Path, name: &str) -> anyhow::Result<()> {
         let stdout = self._container.stdout_to_vec().await?;
         let stderr = self._container.stderr_to_vec().await?;
 
-        tokio::fs::write(directory.join("postgres.stdout.log"), stdout).await?;
-        tokio::fs::write(directory.join("postgres.stderr.log"), stderr).await?;
+        tokio::fs::write(directory.join(format!("{name}.stdout.log")), stdout).await?;
+        tokio::fs::write(directory.join(format!("{name}.stderr.log")), stderr).await?;
 
         Ok(())
     }

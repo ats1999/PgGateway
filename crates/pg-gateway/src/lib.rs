@@ -31,6 +31,7 @@ mod framed;
 mod gateway;
 mod pool;
 mod pool_config;
+mod read_routing;
 mod statement_detector;
 mod startup_parse;
 
@@ -41,6 +42,7 @@ pub use pool_config::{
     merge_with_sources, ConfigLayer, PoolSettings, ResolvedPoolSettings, SettingSource,
     DATABASE_SCOPED_SETTINGS,
 };
+pub use read_routing::{classify, Route};
 pub use connection::{ClientConnection, ServerConnection, StartupIdentity};
 pub use gateway::{serve_connection, Gateway, MAINTENANCE_INTERVAL};
 pub use pool::{

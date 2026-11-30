@@ -8,7 +8,7 @@ databases = {
   postgres = {
     primary = { host = "db-primary", port = 5432 }
     replicas = [{ host = "db-replica", port = 5432 }]
-    pool_config = { max_connections = 40 }
+    pool_config = { max_connections = 40, pool_mode = "transaction" }
     userlist = [{ name = "app", password = "secret" }]
   }
 }
@@ -179,6 +179,7 @@ databases = {
     dbname   = "rule_executor"
     primary  = { host = "db-primary" }
     replicas = [{ host = "db-replica" }]
+    pool_config = { pool_mode = "transaction" }
   }
 }
 "#,
@@ -257,4 +258,60 @@ databases = {
     assert!(!config.allows_client("other", "app"));
     assert!(!config.allows_client("svc", "empty"), "an empty userlist admits nobody");
     assert!(!config.allows_client("svc", "missing"));
+}
+
+const ROUTED_DB: &str = r#"
+databases = {
+  app = {
+    primary  = { host = "p" }
+    replicas = [{ host = "r0" }, { host = "r1" }]
+    pool_config = { pool_mode = "transaction" }
+    userlist = [{ name = "u", password = "pw" }]
+  }
+}
+"#;
+
+#[test]
+fn replicas_work_in_transaction_and_statement_mode() {
+    assert!(GatewayConfig::from_hcl_str(ROUTED_DB).is_ok());
+    let statement = ROUTED_DB.replace("\"transaction\"", "\"statement\"");
+    assert!(GatewayConfig::from_hcl_str(&statement).is_ok());
+    // Read routing is not a setting: it's on whenever there are replicas.
+    let with_knob = ROUTED_DB.replace(
+        r#"pool_mode = "transaction" }"#,
+        r#"pool_mode = "transaction", read_routing = "auto" }"#,
+    );
+    assert!(GatewayConfig::from_hcl_str(&with_knob).is_err());
+}
+
+#[test]
+fn replicas_in_session_mode_are_rejected_at_every_layer() {
+    let expect_rejected = |hcl: &str| {
+        let err = GatewayConfig::from_hcl_str(hcl).unwrap_err();
+        assert!(format!("{err:#}").contains("has replicas, which need pool_mode"), "{err:#}");
+    };
+    // Session is the default pool mode.
+    expect_rejected(&ROUTED_DB.replace(r#"pool_config = { pool_mode = "transaction" }"#, ""));
+    expect_rejected(&ROUTED_DB.replace("\"transaction\"", "\"session\""));
+    // A user, the primary or one replica switching back to session mode.
+    expect_rejected(&ROUTED_DB.replace(
+        r#"{ name = "u", password = "pw" }"#,
+        r#"{ name = "u", password = "pw", pool_config = { pool_mode = "session" } }"#,
+    ));
+    expect_rejected(&ROUTED_DB.replace(
+        r#"primary  = { host = "p" }"#,
+        r#"primary  = { host = "p", pool_config = { pool_mode = "session" } }"#,
+    ));
+    expect_rejected(&ROUTED_DB.replace(
+        r#"{ host = "r1" }"#,
+        r#"{ host = "r1", pool_config = { pool_mode = "session" } }"#,
+    ));
+}
+
+#[test]
+fn session_mode_without_replicas_is_fine() {
+    let hcl = ROUTED_DB
+        .replace(r#"replicas = [{ host = "r0" }, { host = "r1" }]"#, "")
+        .replace("\"transaction\"", "\"session\"");
+    assert!(GatewayConfig::from_hcl_str(&hcl).is_ok());
 }

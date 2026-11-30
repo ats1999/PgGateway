@@ -397,7 +397,7 @@ databases = {{
   db = {{
     primary = {{ host = "127.0.0.1", port = {p} }}
     replicas = [{{ host = "127.0.0.1", port = {r}, pool_config = {{ pool_size = 3 }} }}]
-    pool_config = {{ pool_size = 20 }}
+    pool_config = {{ pool_size = 20, pool_mode = "transaction" }}
   }}
 }}
 "#,

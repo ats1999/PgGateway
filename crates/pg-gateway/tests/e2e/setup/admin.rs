@@ -37,6 +37,8 @@ pub struct PoolState {
     pub connections_opened: i64,
     pub closed_in_transaction: i64,
     pub closed_check_failed: i64,
+    pub checkouts: i64,
+    pub login_failures: i64,
 }
 
 pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
@@ -45,13 +47,18 @@ pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
 
 /// [`pool_state`] of one user's pool (`None`: the only pool, for single-user fixtures).
 pub async fn pool_state_for(gateway: &TestGateway, user: Option<&str>) -> Result<PoolState> {
+    pool_state_at(gateway, user, "primary").await
+}
+
+/// Pool state on one instance: `target` is `primary` or `replica[<i>]`.
+pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &str) -> Result<PoolState> {
     let user_filter = user.map(|u| format!(" AND user = '{u}'")).unwrap_or_default();
     let rows = rows(
         gateway,
         &format!(
             "SELECT active_count, idle_count, waiting_count, wait_timeouts, connections_opened, \
-             closed_in_transaction, closed_check_failed \
-             FROM pools WHERE database = 'pg_gateway_test' AND target = 'primary'{user_filter}"
+             closed_in_transaction, closed_check_failed, checkouts, login_failures \
+             FROM pools WHERE database = 'pg_gateway_test' AND target = '{target}'{user_filter}"
         ),
     )
     .await?;
@@ -70,6 +77,8 @@ pub async fn pool_state_for(gateway: &TestGateway, user: Option<&str>) -> Result
         connections_opened: n(4)?,
         closed_in_transaction: n(5)?,
         closed_check_failed: n(6)?,
+        checkouts: n(7)?,
+        login_failures: n(8)?,
     })
 }
 

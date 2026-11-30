@@ -25,6 +25,7 @@ pub use key::PoolKey;
 use crate::config::{GatewayConfig, PoolMode, UpstreamTarget};
 use crate::connection::ServerConnection;
 use crate::pool_config::ResolvedPoolSettings;
+use crate::read_routing::{replica_order, ReplicaStatus};
 
 /// How long a waiting client re-checks pool state even without a wake-up (safety net).
 const WAIT_RECHECK: Duration = Duration::from_millis(250);
@@ -241,6 +242,18 @@ impl UserDatabasePool {
         self.limits
             .server_idle_timeout
             .is_some_and(|limit| entry.idle_since.elapsed() > limit)
+    }
+
+    /// Backoff and idle state of this pool, for read routing (`active` is filled in by the
+    /// caller across every pool on the instance).
+    fn replica_status(&self, index: usize) -> ReplicaStatus {
+        let state = self.state.lock().unwrap();
+        ReplicaStatus {
+            index,
+            in_backoff: self.login_retry_at(&state).is_some(),
+            active: 0,
+            has_idle: !state.idle.is_empty(),
+        }
     }
 
     fn login_retry_at(&self, state: &PoolState) -> Option<Instant> {
@@ -789,6 +802,36 @@ impl PoolManager {
                 }
             }
         }
+    }
+
+    /// Replicas of `database` to try for one routed read by `user`, best first: fewest active
+    /// queries on the replica (counting every user's pool), see [`replica_order`]. Empty when
+    /// there are no replicas or all are in login backoff for this user.
+    pub async fn replica_candidates(
+        &self,
+        user: &str,
+        database: &str,
+    ) -> anyhow::Result<Vec<UpstreamTarget>> {
+        let count = self.config.replicas(database)?.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statuses = Vec::with_capacity(count);
+        for index in 0..count {
+            let key = PoolKey::for_target(user, database, UpstreamTarget::Replica(index));
+            statuses.push(self.pool_for(key).await?.replica_status(index));
+        }
+        {
+            let pools = self.pools.lock().await;
+            for pool in pools.values().filter(|p| p.key.database == database) {
+                if let UpstreamTarget::Replica(index) = pool.key.target {
+                    if let Some(status) = statuses.get_mut(index) {
+                        status.active += pool.active_count();
+                    }
+                }
+            }
+        }
+        Ok(replica_order(&statuses))
     }
 
     /// `max_db_connections` reached: close an idle connection in another pool of the same
