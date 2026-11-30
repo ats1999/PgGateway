@@ -21,7 +21,7 @@ use super::setup::{
     pg_log::{pids_that_ran, position},
     runner,
     test_context::TestContext,
-    wait::{wait_for_logged, wait_for_pool},
+    wait::{wait_for_logged, wait_for_pool, wait_until},
 };
 
 const RESET_QUERY: &str = "DISCARD ALL";
@@ -248,19 +248,24 @@ async fn transaction_mode_failed_transaction_holds_the_connection_until_rollback
 }
 
 #[tokio::test]
-async fn transaction_mode_does_not_reset_session_state_between_clients() -> Result<()> {
-    run_with("transaction_mode_does_not_reset_session_state_between_clients", "transaction", 1, |context| async move {
-        // server_reset_query only runs in session mode (PgBouncer semantics): with one server
-        // connection, a SET outside a transaction is visible to the next client.
+async fn transaction_mode_set_does_not_leak_to_the_next_client() -> Result<()> {
+    run_with("transaction_mode_set_does_not_leak_to_the_next_client", "transaction", 1, |context| async move {
+        // One server connection, two clients. The gateway tracks a's SET (see
+        // set_tracking.rs), so before b uses that connection its settings are reset.
         let a = GatewayClient::connect(&context).await?;
         let b = GatewayClient::connect(&context).await?;
 
         let pid = a.pid("a").await?;
         a.run("SET application_name = 'from_a'").await?;
         ensure!(b.pid("b").await? == pid, "pool_size = 1: same backend");
-        ensure!(b.show("application_name").await? == "from_a");
+        ensure!(b.show("application_name").await? != "from_a", "a's SET must not reach b");
 
+        // Postgres: RESET ALL ran on that backend between a's SET and b's statement; no
+        // DISCARD ALL (the state was known, only settings needed resetting).
         let log = wait_for_logged(&context, &tagged("b")).await?;
+        let set = position(&log, 0, pid, "SET application_name = 'from_a'").context("SET")?;
+        let reset = position(&log, set, pid, "RESET ALL").context("RESET ALL must follow the SET")?;
+        ensure!(position(&log, reset, pid, &tagged("b")).is_some());
         ensure!(pids_that_ran(&log, RESET_QUERY).is_empty());
 
         a.close().await;
@@ -303,31 +308,41 @@ async fn statement_mode_releases_after_every_statement() -> Result<()> {
 }
 
 #[tokio::test]
-async fn statement_mode_explicit_transaction_keeps_its_connection() -> Result<()> {
-    run_with("statement_mode_explicit_transaction_keeps_its_connection", "statement", 1, |context| async move {
-        // Today statement mode releases on an idle ReadyForQuery, like transaction mode, so an
-        // explicit transaction still works and holds its connection until COMMIT.
-        let a = GatewayClient::connect(&context).await?;
-        let b = GatewayClient::connect(&context).await?;
+async fn statement_mode_rejects_a_transaction_block() -> Result<()> {
+    run_with("statement_mode_rejects_a_transaction_block", "statement", 1, |context| async move {
+        // PgBouncer semantics: in statement mode every statement is its own transaction.
+        let client = GatewayClient::connect(&context).await?;
+        let pid = client.pid("before").await?;
+        let message = client.run_err("BEGIN").await?;
+        ensure!(message == "transaction blocks not allowed in statement pooling mode", "{message}");
 
-        a.run("BEGIN").await?;
-        let pid = a.pid("a-in-txn").await?;
-        wait_for_pool(&context, "1 active", |p| p.active == 1).await?;
-        ensure!(b.pid("b-blocked").await.is_err(), "b waits while a is in a transaction");
-        a.run("COMMIT").await?;
-        wait_for_pool(&context, "released after COMMIT", |p| p.active == 0).await?;
+        // The client is disconnected, and the connection (left inside BEGIN) is closed.
+        wait_until("client gone", || admin::client_states(&context.gateway), |s| s.is_empty()).await?;
+        let state = wait_for_pool(&context, "nothing left", |p| p.active == 0 && p.idle == 0).await?;
+        ensure!(state.closed_in_transaction == 1, "{state:?}");
 
-        let c = GatewayClient::connect(&context).await?;
-        ensure!(c.pid("c-after-commit").await? == pid);
+        // Other clients are unaffected and get a fresh connection.
+        let next = GatewayClient::connect(&context).await?;
+        ensure!(next.pid("after").await? != pid);
+        next.close().await;
+        Ok(())
+    })
+    .await
+}
 
-        let log = wait_for_logged(&context, &tagged("c-after-commit")).await?;
-        ensure!(pids_that_ran(&log, &tagged("b-blocked")).is_empty());
-        let begin = position(&log, 0, pid, "BEGIN").context("BEGIN not logged")?;
-        ensure!(position(&log, begin, pid, "COMMIT").is_some());
-
-        a.close().await;
-        b.close().await;
-        c.close().await;
+#[tokio::test]
+async fn statement_mode_allows_a_transaction_inside_a_single_query() -> Result<()> {
+    run_with("statement_mode_allows_a_transaction_inside_a_single_query", "statement", 1, |context| async move {
+        // BEGIN … COMMIT in one query ends outside a transaction: nothing to pool across.
+        let client = GatewayClient::connect(&context).await?;
+        client.run("CREATE TABLE stmt_items (id int)").await?;
+        client.run("BEGIN; INSERT INTO stmt_items VALUES (1); INSERT INTO stmt_items VALUES (2); COMMIT").await?;
+        ensure!(client.run("SELECT count(*) FROM stmt_items").await?[0][0].as_deref() == Some("2"));
+        // Extended protocol, autocommit: fine too.
+        let rows = client.inner().query("SELECT count(*)::int FROM stmt_items WHERE id = $1", &[&1_i32]).await?;
+        ensure!(rows[0].get::<_, i32>(0) == 1);
+        ensure!(admin::pool_state(&context.gateway).await?.closed_in_transaction == 0);
+        client.close().await;
         Ok(())
     })
     .await

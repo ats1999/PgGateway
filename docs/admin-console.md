@@ -103,6 +103,8 @@ psql -h 127.0.0.1 -p 6432 -U postgres -d pg_gateway -c "SHOW POOLS;"
 | `closed_evicted` | Closed to make room under `max_db_connections`. |
 | `closed_dead` | Idle connections the server had closed (or that received data while idle, e.g. a terminated backend's FATAL), discarded at checkout or by the 1s maintenance sweep. |
 | `closed_replica_down` | Idle connections closed because their replica was marked down by its health check. |
+| `settings_matched` | Checkouts that found an idle connection already carrying the client's `SET` values ([SET tracking](configuration.md#set-tracking)). |
+| `settings_applied` | Checkouts where the client's `SET` values had to be applied (or cleared) first. |
 
 Every `closed_*` and count column is cumulative since gateway start.
 

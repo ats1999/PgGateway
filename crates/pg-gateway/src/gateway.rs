@@ -20,6 +20,7 @@ use crate::pool::{
 };
 use crate::pool_config::ResolvedPoolSettings;
 use crate::read_routing::{ReadRouter, Route};
+use crate::session_settings::{transition_sql, Settings, SettingsTracker};
 use crate::statement_detector::{detect_transaction_status, TransactionStatus};
 
 /// How often idle connections are reaped and `min_pool_size` is topped up.
@@ -390,8 +391,14 @@ pub async fn serve_connection(
     let (mut client_read, mut client_write) = client.into_split();
     let mut client_frames = FrameReader::new();
     let mut router = ReadRouter::default();
+    // Transaction/statement mode: the client's SETs follow it across server connections.
+    let mut tracker = SettingsTracker::new(session.limits.pool_mode != PoolMode::Session);
 
-    let first = until(login_deadline, first_checkout(&mut client_write, &session)).await;
+    let first = until(
+        login_deadline,
+        first_checkout(&mut client_write, &session, tracker.enabled),
+    )
+    .await;
     let (upstream, mut checkout) = match first {
         Some(Ok(pair)) => pair,
         Some(Err(error)) => return Err(error),
@@ -416,6 +423,7 @@ pub async fn serve_connection(
                 &session,
                 None,
                 &mut router,
+                &mut tracker,
                 UpstreamTarget::Primary,
                 false,
             )
@@ -472,7 +480,8 @@ pub async fn serve_connection(
         // another replica, then the primary; each failed instance is tried once.
         let mut failed: Vec<UpstreamTarget> = Vec::new();
         outcome = loop {
-            let (target, upstream, next) = match routed_checkout(&session, route, &failed).await {
+            let wanted = tracker.enabled.then_some(&tracker.client);
+            let (target, upstream, next) = match routed_checkout(&session, route, &failed, wanted).await {
                 Ok(checked_out) => checked_out,
                 Err(error) => {
                     let code = if error.is::<CheckoutError>() {
@@ -499,6 +508,7 @@ pub async fn serve_connection(
                 &session,
                 Some(pending.clone()),
                 &mut router,
+                &mut tracker,
                 target,
                 retryable,
             )
@@ -528,9 +538,13 @@ pub async fn serve_connection(
 async fn first_checkout(
     client_write: &mut OwnedWriteHalf,
     session: &Session<'_>,
+    track_settings: bool,
 ) -> anyhow::Result<(TcpStream, PooledServerConnection)> {
     session.guard.set_state(ClientState::Waiting);
-    let checkout = match session.gateway.pools.checkout(&session.key).await {
+    // A new client has no settings yet: prefer a clean connection, else clear it.
+    let no_settings = Settings::new();
+    let wanted = track_settings.then_some(&no_settings);
+    let checkout = match session.gateway.pools.checkout_matching(&session.key, wanted).await {
         Ok(checkout) => checkout,
         Err(error) => {
             send_fatal(
@@ -546,9 +560,12 @@ async fn first_checkout(
     match checkout {
         Checkout::Idle(mut conn) => {
             trace!(event = "pool_checkout", user = %session.identity.user, source = "idle_pool");
+            let mut stream = conn.take_stream();
+            if let Some(wanted) = wanted {
+                stream = apply_settings(stream, &mut conn, wanted).await?;
+            }
             ClientConnection::replay_auth_flight_to_client_write(client_write, conn.auth_flight())
                 .await?;
-            let stream = conn.take_stream();
             Ok((stream, conn))
         }
         Checkout::Connect(slot) => {
@@ -597,6 +614,7 @@ async fn routed_checkout(
     session: &Session<'_>,
     route: Route,
     failed: &[UpstreamTarget],
+    wanted: Option<&Settings>,
 ) -> anyhow::Result<(UpstreamTarget, TcpStream, PooledServerConnection)> {
     let target = match route {
         Route::Primary => UpstreamTarget::Primary,
@@ -608,7 +626,7 @@ async fn routed_checkout(
                 .replica_candidates(&session.identity.user, &session.identity.database)
                 .await?;
             for target in candidates.into_iter().filter(|t| !failed.contains(t)) {
-                match next_checkout(session, target).await {
+                match next_checkout(session, target, wanted).await {
                     Ok((stream, conn)) => {
                         trace!(event = "read_routed", user = %session.identity.user, %target);
                         return Ok((target, stream, conn));
@@ -628,7 +646,7 @@ async fn routed_checkout(
             UpstreamTarget::Primary
         }
     };
-    let (stream, conn) = next_checkout(session, target).await?;
+    let (stream, conn) = next_checkout(session, target, wanted).await?;
     Ok((target, stream, conn))
 }
 
@@ -637,6 +655,7 @@ async fn routed_checkout(
 async fn next_checkout(
     session: &Session<'_>,
     target: UpstreamTarget,
+    wanted: Option<&Settings>,
 ) -> anyhow::Result<(TcpStream, PooledServerConnection)> {
     session.guard.set_state(ClientState::Waiting);
     let key = PoolKey::for_target(
@@ -644,10 +663,10 @@ async fn next_checkout(
         session.identity.database.clone(),
         target,
     );
-    match session.gateway.pools.checkout(&key).await? {
+    let (stream, mut conn) = match session.gateway.pools.checkout_matching(&key, wanted).await? {
         Checkout::Idle(mut conn) => {
             let stream = conn.take_stream();
-            Ok((stream, conn))
+            (stream, conn)
         }
         Checkout::Connect(slot) => {
             let pool = slot.pool();
@@ -665,15 +684,40 @@ async fn next_checkout(
                 Ok((server, auth_flight)) => {
                     let mut conn = slot.attach(server.into_tcp(), auth_flight);
                     let stream = conn.take_stream();
-                    Ok((stream, conn))
+                    (stream, conn)
                 }
                 Err(error) => {
                     slot.login_failed();
-                    Err(error)
+                    return Err(error);
                 }
             }
         }
-    }
+    };
+    let stream = match wanted {
+        Some(wanted) => apply_settings(stream, &mut conn, wanted).await?,
+        None => stream,
+    };
+    Ok((stream, conn))
+}
+
+/// Make `conn` carry exactly the client's session settings (one round trip, only if they
+/// differ). On failure the connection is dropped, which closes it and frees its slot.
+async fn apply_settings(
+    stream: TcpStream,
+    conn: &mut PooledServerConnection,
+    wanted: &Settings,
+) -> anyhow::Result<TcpStream> {
+    let Some(sql) = transition_sql(&conn.settings, wanted) else {
+        return Ok(stream);
+    };
+    let mut server = ServerConnection::from_tcp(stream);
+    server
+        .prepare_for_reuse(&sql)
+        .await
+        .map_err(|error| anyhow::anyhow!("applying session settings (`{sql}`) failed: {error:?}"))?;
+    conn.settings = wanted.clone();
+    conn.note_settings_applied();
+    Ok(server.into_tcp())
 }
 
 /// Relay one leg between client and upstream, tracking transaction state from
@@ -688,6 +732,7 @@ async fn relay(
     session: &Session<'_>,
     pending: Option<Bytes>,
     router: &mut ReadRouter,
+    tracker: &mut SettingsTracker,
     target: UpstreamTarget,
     retryable: bool,
 ) -> anyhow::Result<RelayOutcome> {
@@ -711,6 +756,7 @@ async fn relay(
     // While replayable, the result's RowDescription is held back (Postgres sends it before the
     // query has produced anything, and flushes it with a FATAL if the backend is terminated).
     let mut held: Option<Bytes> = None;
+    tracker.begin_leg();
 
     if let Some(frame) = pending {
         if let Err(error) = server_write.write_all(&frame).await {
@@ -721,6 +767,11 @@ async fn relay(
         }
         note_client_message(frame[0], &mut outstanding, &mut unsynced);
         router.observe(&frame, target);
+        tracker.on_client_message(
+            &frame,
+            checkout.state == ConnectionState::InTransaction,
+            &mut checkout.settings_unknown,
+        );
         client_sent = true;
     }
 
@@ -742,6 +793,11 @@ async fn relay(
                         server_write.write_all(&frame).await.context("forward to upstream")?;
                         note_client_message(frame[0], &mut outstanding, &mut unsynced);
                         router.observe(&frame, target);
+                        tracker.on_client_message(
+                            &frame,
+                            checkout.state == ConnectionState::InTransaction,
+                            &mut checkout.settings_unknown,
+                        );
                         client_sent = true;
                     }
                     // Terminate, EOF, or a broken client socket all end the session.
@@ -771,6 +827,9 @@ async fn relay(
                 if let Some(description) = held.take() {
                     client_write.write_all(&description).await.context("forward to client")?;
                 }
+                if frame[0] == b'E' {
+                    tracker.on_server_error();
+                }
                 let mut release = false;
                 if frame[0] == b'Z' {
                     outstanding = outstanding.saturating_sub(1);
@@ -788,6 +847,21 @@ async fn relay(
                                 ConnectionState::Idle => None,
                             };
                             checkout.state = new_state;
+                        }
+                        tracker.on_ready(
+                            status == TransactionStatus::Idle,
+                            &mut checkout.settings,
+                            &mut checkout.settings_unknown,
+                        );
+                        // Statement mode (PgBouncer): every statement is its own transaction;
+                        // a transaction block can't be pooled, so the client is disconnected
+                        // and the server connection (mid-transaction) is closed.
+                        if rejects_transaction_block(pool_mode, status) {
+                            let message = "transaction blocks not allowed in statement pooling mode";
+                            debug!(user = %session.identity.user, "{message}");
+                            send_fatal(client_write, sqlstate::PROTOCOL_VIOLATION, message).await;
+                            let upstream = reunite(server_read, server_write)?;
+                            return Ok(RelayOutcome::TimedOut(upstream));
                         }
                         release = client_sent
                             && outstanding == 0
@@ -870,6 +944,12 @@ fn reunite(
         .map_err(|_| anyhow::anyhow!("reunite upstream halves"))
 }
 
+/// Statement mode doesn't allow transaction blocks (PgBouncer semantics): a `ReadyForQuery`
+/// inside one ends the client's session.
+fn rejects_transaction_block(pool_mode: PoolMode, status: TransactionStatus) -> bool {
+    pool_mode == PoolMode::Statement && status != TransactionStatus::Idle
+}
+
 /// Transaction/statement modes give the upstream back on an idle `ReadyForQuery`.
 fn should_release_upstream(pool_mode: PoolMode, status: TransactionStatus) -> bool {
     match pool_mode {
@@ -931,6 +1011,19 @@ mod tests {
         assert_eq!(outstanding, 1);
         note_client_message(b'Q', &mut outstanding, &mut unsynced);
         assert_eq!(outstanding, 2);
+    }
+
+    #[test]
+    fn only_statement_mode_rejects_transaction_blocks() {
+        use TransactionStatus::{FailedTransaction, Idle, InTransaction};
+        assert!(rejects_transaction_block(PoolMode::Statement, InTransaction));
+        assert!(rejects_transaction_block(PoolMode::Statement, FailedTransaction));
+        assert!(!rejects_transaction_block(PoolMode::Statement, Idle));
+        for mode in [PoolMode::Session, PoolMode::Transaction] {
+            for status in [Idle, InTransaction, FailedTransaction] {
+                assert!(!rejects_transaction_block(mode, status), "{mode:?} {status:?}");
+            }
+        }
     }
 
     #[test]

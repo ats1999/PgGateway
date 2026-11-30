@@ -41,6 +41,8 @@ pub struct PoolState {
     pub login_failures: i64,
     pub closed_dead: i64,
     pub closed_replica_down: i64,
+    pub settings_matched: i64,
+    pub settings_applied: i64,
 }
 
 pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
@@ -60,7 +62,7 @@ pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &s
         &format!(
             "SELECT active_count, idle_count, waiting_count, wait_timeouts, connections_opened, \
              closed_in_transaction, closed_check_failed, checkouts, login_failures, closed_dead, \
-             closed_replica_down \
+             closed_replica_down, settings_matched, settings_applied \
              FROM pools WHERE database = 'pg_gateway_test' AND target = '{target}'{user_filter}"
         ),
     )
@@ -84,6 +86,8 @@ pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &s
         login_failures: n(8)?,
         closed_dead: n(9)?,
         closed_replica_down: n(10)?,
+        settings_matched: n(11)?,
+        settings_applied: n(12)?,
     })
 }
 

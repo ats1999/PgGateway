@@ -27,6 +27,7 @@ use crate::connection::ServerConnection;
 use crate::pool_config::ResolvedPoolSettings;
 use crate::health::{self, ProbeTarget, ReplicaHealth};
 use crate::read_routing::{replica_order, ReplicaStatus};
+use crate::session_settings::{classify_sql, Settings, StateEffect};
 
 /// How long a waiting client re-checks pool state even without a wake-up (safety net).
 const WAIT_RECHECK: Duration = Duration::from_millis(250);
@@ -66,6 +67,8 @@ impl std::error::Error for CheckoutError {}
 struct IdleEntry {
     stream: TcpStream,
     auth_flight: Bytes,
+    /// Session settings applied on this connection (see `session_settings.rs`).
+    settings: Settings,
     /// When the connection went idle; drives `server_idle_timeout` and `server_check_delay`.
     idle_since: Instant,
 }
@@ -88,6 +91,11 @@ pub struct PoolStats {
     pub closed_dead: AtomicU64,
     /// Idle connections closed because their replica was marked down.
     pub closed_replica_down: AtomicU64,
+    /// Checkouts that found an idle connection already carrying the client's (non-empty)
+    /// session settings.
+    pub settings_matched: AtomicU64,
+    /// Checkouts where the client's session settings had to be applied first.
+    pub settings_applied: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -276,13 +284,32 @@ impl UserDatabasePool {
         self.notify.notify_waiters();
     }
 
-    fn try_checkout(self: &Arc<Self>) -> TryCheckout {
+    /// `wanted`: the client's session settings (transaction/statement mode). An idle
+    /// connection already carrying exactly those is preferred over the most recent one.
+    fn try_checkout(self: &Arc<Self>, wanted: Option<&Settings>) -> TryCheckout {
         let mut expired = Vec::new();
         let outcome = {
             let mut state = self.state.lock().unwrap();
-            // Most recently used first; expired or dead entries found on the way are closed.
             let mut picked = None;
-            while let Some(entry) = state.idle.pop() {
+            if let Some(wanted) = wanted {
+                if let Some(at) = state.idle.iter().rposition(|entry| &entry.settings == wanted) {
+                    let entry = state.idle.remove(at);
+                    if self.is_idle_expired(&entry) {
+                        expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                    } else if health::is_dead(&entry.stream) {
+                        expired.push((entry.stream, &self.stats.closed_dead));
+                    } else {
+                        if !wanted.is_empty() {
+                            bump(&self.stats.settings_matched);
+                        }
+                        picked = Some(entry);
+                    }
+                }
+            }
+            // Otherwise most recently used first; expired or dead entries found on the way are
+            // closed.
+            while picked.is_none() {
+                let Some(entry) = state.idle.pop() else { break };
                 if self.is_idle_expired(&entry) {
                     expired.push((entry.stream, &self.stats.closed_idle_timeout));
                     continue;
@@ -292,7 +319,6 @@ impl UserDatabasePool {
                     continue;
                 }
                 picked = Some(entry);
-                break;
             }
             if let Some(entry) = picked {
                 state.active += 1;
@@ -300,6 +326,7 @@ impl UserDatabasePool {
                     entry.stream,
                     entry.auth_flight,
                     Some(entry.idle_since),
+                    entry.settings,
                 )))
             } else if let Some(retry_at) = self.login_retry_at(&state) {
                 TryCheckout::Wait {
@@ -344,12 +371,15 @@ impl UserDatabasePool {
         stream: TcpStream,
         auth_flight: Bytes,
         idle_since: Option<Instant>,
+        settings: Settings,
     ) -> PooledServerConnection {
         PooledServerConnection {
             stream: Some(stream),
             auth_flight,
             state: ConnectionState::Idle,
             idle_since,
+            settings,
+            settings_unknown: false,
             pool: Some(Arc::clone(self)),
         }
     }
@@ -459,7 +489,14 @@ impl UserDatabasePool {
     /// Put a released connection back, or close it. The connection stays counted as active
     /// until it is back in the idle list or closed, so nobody can claim its slot while the
     /// reset query is still running.
-    async fn release(&self, stream: TcpStream, auth_flight: Bytes, state: ConnectionState) {
+    async fn release(
+        &self,
+        stream: TcpStream,
+        auth_flight: Bytes,
+        state: ConnectionState,
+        mut settings: Settings,
+        settings_unknown: bool,
+    ) {
         // A client that left mid-transaction leaves server state nobody can clean up safely.
         if state == ConnectionState::InTransaction {
             trace!(user = %self.key.user, "pool: closing connection released inside a transaction");
@@ -468,15 +505,28 @@ impl UserDatabasePool {
         }
 
         let mut server = ServerConnection::from_tcp(stream);
+        // Session state the gateway couldn't follow (see `session_settings.rs`): wipe it so it
+        // can't reach the next client.
+        let mut wipe = settings_unknown;
+        let mut resets: Vec<&str> = Vec::new();
         if self.limits.needs_server_reset() {
-            if let Err(error) = server
-                .prepare_for_reuse(&self.limits.server_reset_query)
-                .await
-            {
+            resets.push(&self.limits.server_reset_query);
+            match classify_sql(&self.limits.server_reset_query) {
+                StateEffect::Tracked(change) => change.apply(&mut settings),
+                StateEffect::Untracked => wipe = true,
+                StateEffect::None => {}
+            }
+        }
+        if wipe {
+            resets.insert(0, "DISCARD ALL");
+            settings.clear();
+        }
+        for reset in resets {
+            if let Err(error) = server.prepare_for_reuse(reset).await {
                 warn!(
                     user = %self.key.user,
                     database = %self.key.database,
-                    "pool: server_reset_query failed, closing connection: {error:?}"
+                    "pool: `{reset}` failed on release, closing connection: {error:?}"
                 );
                 self.close_active(server.into_tcp(), &self.stats.closed_reset_failed);
                 return;
@@ -493,6 +543,7 @@ impl UserDatabasePool {
                 pool_state.idle.push(IdleEntry {
                     stream,
                     auth_flight,
+                    settings,
                     idle_since: Instant::now(),
                 });
                 None
@@ -580,7 +631,7 @@ impl ConnectSlot {
             state.login_failed_at = None;
         }
         bump(&pool.stats.connections_opened);
-        pool.checked_out(stream, auth_flight, None)
+        pool.checked_out(stream, auth_flight, None, Settings::new())
     }
 
     fn attach_idle(mut self, stream: TcpStream, auth_flight: Bytes) {
@@ -592,6 +643,7 @@ impl ConnectSlot {
             state.idle.push(IdleEntry {
                 stream,
                 auth_flight,
+                settings: Settings::new(),
                 idle_since: Instant::now(),
             });
         }
@@ -630,6 +682,11 @@ pub struct PooledServerConnection {
     pub state: ConnectionState,
     /// Set when reused from the idle list.
     idle_since: Option<Instant>,
+    /// Session settings applied on this connection; the gateway keeps it in sync with what
+    /// it runs here.
+    pub settings: Settings,
+    /// Session state changed in a way the gateway couldn't follow: `DISCARD ALL` on release.
+    pub settings_unknown: bool,
     pool: Option<Arc<UserDatabasePool>>,
 }
 
@@ -645,7 +702,16 @@ impl PooledServerConnection {
     pub async fn release(mut self, stream: TcpStream) {
         if let Some(pool) = self.pool.take() {
             let auth_flight = std::mem::take(&mut self.auth_flight);
-            pool.release(stream, auth_flight, self.state).await;
+            let settings = std::mem::take(&mut self.settings);
+            pool.release(stream, auth_flight, self.state, settings, self.settings_unknown)
+                .await;
+        }
+    }
+
+    /// The gateway applied the client's session settings on this connection.
+    pub fn note_settings_applied(&self) {
+        if let Some(pool) = &self.pool {
+            bump(&pool.stats.settings_applied);
         }
     }
 
@@ -687,6 +753,8 @@ pub struct PoolSnapshot {
     pub closed_evicted: u64,
     pub closed_dead: u64,
     pub closed_replica_down: u64,
+    pub settings_matched: u64,
+    pub settings_applied: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -883,6 +951,16 @@ impl PoolManager {
     /// pool, the database, or the login backoff say no — at most until `deadline`
     /// (`query_wait_timeout`).
     pub async fn checkout(&self, key: &PoolKey) -> anyhow::Result<Checkout> {
+        self.checkout_matching(key, None).await
+    }
+
+    /// [`PoolManager::checkout`], preferring an idle connection that already carries `wanted`
+    /// session settings (transaction/statement mode; `None` = no preference).
+    pub async fn checkout_matching(
+        &self,
+        key: &PoolKey,
+        wanted: Option<&Settings>,
+    ) -> anyhow::Result<Checkout> {
         let pool = self.pool_for(key.clone()).await?;
         let started = Instant::now();
         let deadline = pool.limits.query_wait_timeout.map(|limit| started + limit);
@@ -897,7 +975,7 @@ impl PoolManager {
             pool_notified.as_mut().enable();
             db_notified.as_mut().enable();
 
-            match pool.try_checkout() {
+            match pool.try_checkout(wanted) {
                 TryCheckout::Ready(Checkout::Idle(mut conn)) => {
                     if !pool.check_reused(&mut conn).await {
                         continue;
@@ -1077,6 +1155,8 @@ impl PoolManager {
                 closed_evicted: load(&stats.closed_evicted),
                 closed_dead: load(&stats.closed_dead),
                 closed_replica_down: load(&stats.closed_replica_down),
+                settings_matched: load(&stats.settings_matched),
+                settings_applied: load(&stats.settings_applied),
             });
         }
         out

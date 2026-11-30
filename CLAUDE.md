@@ -21,6 +21,7 @@ crates/pg-gateway/src/
   statement_detector.rs     transaction/statement detection used by transaction & statement modes
   read_routing.rs           read/write split: SQL classifier, prepared-statement pinning, replica order
   health.rs                 replica health checks (1s probe), dead idle-connection detection, in-flight read failover rules
+  session_settings.rs       SET tracking: classify SET/RESET, per-client tracker, transition SQL
   admin/                    virtual admin DB (`pg_gateway`): SQLite-backed store, SHOW → SELECT mapping, wire output
 docs/                       configuration.md, admin-console.md, pgbouncer-admin-comparison.md
 pg-gateway.example.hcl      annotated example config
@@ -89,8 +90,13 @@ HCL file from `PG_GATEWAY_CONFIG`. Reference: `docs/configuration.md`.
 
 - **Pool modes** (`should_release_upstream` in `gateway.rs`): `session` pins the server
   connection for the client's lifetime and runs `server_reset_query` on release; `transaction`
-  releases on `ReadyForQuery` idle; `statement` releases after every completed query. A
-  connection released while still inside a transaction is closed, not pooled.
+  releases on `ReadyForQuery` idle; `statement` releases after every completed query and, like
+  PgBouncer, disconnects a client whose statement leaves a transaction open
+  (`rejects_transaction_block`). A connection released while still inside a transaction is
+  closed, not pooled.
+- SET tracking (transaction/statement mode, `session_settings.rs`): client SETs are applied on
+  every connection it gets; checkout prefers a connection with matching settings; untrackable
+  state changes mark the connection unknown → `DISCARD ALL` on release.
 - Reset runs only in session mode unless `server_reset_query_always = true`
   (`needs_server_reset`).
 - Read routing is decided only when a transaction/statement-mode client has no server connection

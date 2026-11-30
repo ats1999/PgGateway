@@ -70,7 +70,9 @@ PG_GATEWAY_CONFIG=pg-gateway.example.hcl cargo run -p pg-gateway
 
 - **`session`** (default) — Upstream connection stays with one client for the whole session; after disconnect it is reset and returned to the pool for the next client.
 - **`transaction`** — Server connection only for the current transaction (or single autocommit statement). Returned to the pool on `ReadyForQuery` idle; the client may get another server connection for the next transaction while staying connected.
-- **`statement`** — Same release timing as transaction (idle after each completed query). Treat workloads as stateless (no session-pinned prepared statements / `SET`).
+- **`statement`** — Released after every completed query. Transaction blocks are not allowed (as in PgBouncer): a client whose statement leaves a transaction open is disconnected with `transaction blocks not allowed in statement pooling mode`. `BEGIN; …; COMMIT` inside one query is fine.
+
+In `transaction` and `statement` mode the gateway tracks each client's `SET`s and applies them on whichever server connection it gets, preferring one that already carries them ([SET tracking](docs/configuration.md#set-tracking)).
 
 **How it works**: one idle queue per `(user, database)`. Acquire reuses idle connections matching the pool mode rules, or opens a new connection to the database’s primary; release resets connection state and decides whether to pin/unpin based on pool mode and transaction status.
 

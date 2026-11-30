@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS pools (
     closed_evicted INTEGER NOT NULL,
     closed_dead INTEGER NOT NULL,
     closed_replica_down INTEGER NOT NULL,
+    settings_matched INTEGER NOT NULL,
+    settings_applied INTEGER NOT NULL,
     PRIMARY KEY (database, user, target)
 );
 CREATE TABLE IF NOT EXISTS replicas (
@@ -192,9 +194,9 @@ impl AdminStore {
                     login_backoff_seconds, checkouts, waits, wait_timeouts, connections_opened,
                     login_failures, closed_idle_timeout, closed_max_idle, closed_check_failed,
                     closed_reset_failed, closed_in_transaction, closed_evicted, closed_dead,
-                    closed_replica_down
+                    closed_replica_down, settings_matched, settings_applied
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                          ?21,?22,?23,?24,?25,?26,?27,?28)",
+                          ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
                 rusqlite::params![
                     snap.database,
                     snap.user,
@@ -227,6 +229,8 @@ impl AdminStore {
                     count(snap.closed_evicted),
                     count(snap.closed_dead),
                     count(snap.closed_replica_down),
+                    count(snap.settings_matched),
+                    count(snap.settings_applied),
                 ],
             )?;
         }

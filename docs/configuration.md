@@ -176,9 +176,23 @@ PG_GATEWAY_CONFIG=pg-gateway.example.hcl cargo run -p pg-gateway
 |------|------------------|
 | `session` | One upstream per client session; reusable after disconnect with `server_reset_query` when applicable. |
 | `transaction` | Released to the pool on an idle `ReadyForQuery` once every request the client sent has been answered. Between transactions the client holds **no** upstream: the next one is checked out when the client sends its next message. |
-| `statement` | Same release timing as `transaction`; treat as stateless across statements. |
+| `statement` | Released after every completed query. **Transaction blocks are not allowed** (PgBouncer semantics): if a statement leaves the client inside a transaction (`BEGIN`), the client gets `FATAL 08P01 transaction blocks not allowed in statement pooling mode` and is disconnected, and that server connection is closed. A transaction that starts and ends within one query (`BEGIN; …; COMMIT`) is fine. |
 
 A connection released while still inside a transaction (the client disconnected or timed out mid-transaction) is closed, never pooled.
+
+## SET tracking
+
+In `transaction` and `statement` mode a client's statements run on whichever server connection is free, so a plain `SET` would stay behind on one connection and leak to the next client. The gateway instead remembers each client's session settings and each pooled connection's settings. Not configurable.
+
+- **Follows the client:** before a client's work runs on a connection, the gateway makes the connection carry exactly the client's settings, in one round trip (`RESET name; SET name = value; …`, or `RESET ALL` for a client with none). This includes replica connections used for routed reads.
+- **Affinity:** at checkout, an idle connection already carrying exactly the client's settings is preferred over the most recently used one, so nothing needs applying (`settings_matched` vs `settings_applied` in `SHOW POOLS`).
+- **Never leaks:** a client with no settings gets a clean connection, or a reset one.
+
+**Tracked** (a single statement, simple query protocol, outside a transaction block, and only once it succeeds): `SET [SESSION] name = value` / `TO value`, `SET name TO DEFAULT`, `RESET name`, `RESET ALL`, `DISCARD ALL`, `SET TIME ZONE`, `SET NAMES`, `SET SCHEMA`. `SET LOCAL` ends with its transaction and needs no tracking.
+
+**Not followed:** `SET` inside a transaction block, in a multi-statement query or via the extended protocol, `SET ROLE` / `SET SESSION AUTHORIZATION`, `set_config()`, other `RESET`/`DISCARD` forms. The gateway marks that connection's state unknown and runs `DISCARD ALL` before it is pooled again, so the change can't reach another client. The client loses that change too: send such settings as plain `SET` statements outside transactions.
+
+Caveats: `RESET` returns a parameter to its server default, not to a value set by `connect_query`. Session mode is unaffected (one connection per client, `server_reset_query` on release).
 
 Details: [README.md](../README.md#connection-pooling-modes).
 

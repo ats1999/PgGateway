@@ -17,6 +17,8 @@ use crate::config::GatewayConfig;
 struct MockPg {
     addr: String,
     accepted: Arc<AtomicUsize>,
+    /// Every simple query received, in order.
+    queries: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl MockPg {
@@ -24,15 +26,17 @@ impl MockPg {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let accepted = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
         let counter = Arc::clone(&accepted);
+        let log = Arc::clone(&queries);
         tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else { return };
                 counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(serve_mock(socket));
+                tokio::spawn(serve_mock(socket, Arc::clone(&log)));
             }
         });
-        Self { addr, accepted }
+        Self { addr, accepted, queries }
     }
 
     fn port(&self) -> u16 {
@@ -41,6 +45,10 @@ impl MockPg {
 
     fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
+    }
+
+    fn queries(&self) -> Vec<String> {
+        self.queries.lock().unwrap().clone()
     }
 }
 
@@ -51,7 +59,7 @@ fn backend(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn serve_mock(mut socket: TcpStream) {
+async fn serve_mock(mut socket: TcpStream, log: Arc<std::sync::Mutex<Vec<String>>>) {
     let Ok(StartupRequest::Startup(_)) = read_startup_request(&mut socket).await else { return };
     let mut hello = backend(b'R', &0i32.to_be_bytes());
     hello.extend(backend(b'Z', b"I"));
@@ -65,7 +73,9 @@ async fn serve_mock(mut socket: TcpStream) {
         if msg.tag() != b'Q' {
             continue;
         }
-        let sql = String::from_utf8_lossy(&msg.raw[5..]).to_lowercase();
+        let sql = String::from_utf8_lossy(&msg.raw[5..]).trim_end_matches('\0').to_string();
+        log.lock().unwrap().push(sql.clone());
+        let sql = sql.to_lowercase();
         if sql.contains("hangup") {
             return;
         }
@@ -681,4 +691,88 @@ async fn marking_a_replica_down_closes_its_idle_connections() {
     manager.mark_replica_down("db", 0, "boom").await;
     assert_eq!(pool.stats().closed_replica_down.load(Ordering::Relaxed), 1);
     assert_eq!(manager.replica_health("db", 0).unwrap().snapshot().failures, 2);
+}
+
+// ── session settings ───────────────────────────────────────────────────────────────────
+
+fn settings(pairs: &[(&str, &str)]) -> crate::session_settings::Settings {
+    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+async fn release_with(mut conn: PooledServerConnection, carried: crate::session_settings::Settings) {
+    conn.settings = carried;
+    release(conn).await;
+}
+
+#[tokio::test]
+async fn checkout_prefers_an_idle_connection_with_the_same_settings() {
+    let mock = MockPg::start().await;
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"transaction\"", ""));
+    let a = checkout_connected(&manager, &key("u")).await;
+    let b = checkout_connected(&manager, &key("u")).await;
+    let web = settings(&[("application_name", "'web'")]);
+    // `a` carries the settings and goes idle first; `b` (clean) is the most recent.
+    release_with(a, web.clone()).await;
+    release_with(b, Default::default()).await;
+
+    // Plain LIFO would hand out `b`; the settings match wins.
+    let Checkout::Idle(conn) = manager.checkout_matching(&key("u"), Some(&web)).await.unwrap() else {
+        panic!("expected an idle connection");
+    };
+    assert_eq!(conn.settings, web);
+    let pool = manager.pool_for(key("u")).await.unwrap();
+    assert_eq!(pool.stats().settings_matched.load(Ordering::Relaxed), 1);
+    drop(conn);
+
+    // No match: the most recent connection, whatever it carries.
+    let other = settings(&[("application_name", "'batch'")]);
+    let Checkout::Idle(conn) = manager.checkout_matching(&key("u"), Some(&other)).await.unwrap() else {
+        panic!("expected an idle connection");
+    };
+    assert!(conn.settings.is_empty());
+    assert_eq!(pool.stats().settings_matched.load(Ordering::Relaxed), 1, "not a match");
+}
+
+#[tokio::test]
+async fn unknown_session_state_is_discarded_on_release() {
+    let mock = MockPg::start().await;
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"transaction\"", ""));
+    let mut conn = checkout_connected(&manager, &key("u")).await;
+    conn.settings = settings(&[("work_mem", "'8MB'")]);
+    conn.settings_unknown = true;
+    release(conn).await;
+
+    assert_eq!(mock.queries(), ["DISCARD ALL"]);
+    let Checkout::Idle(conn) = manager.checkout(&key("u")).await.unwrap() else {
+        panic!("expected the connection back in the pool");
+    };
+    assert!(conn.settings.is_empty(), "DISCARD ALL cleared the settings");
+}
+
+#[tokio::test]
+async fn known_settings_survive_release_in_transaction_mode() {
+    let mock = MockPg::start().await;
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"transaction\"", ""));
+    let conn = checkout_connected(&manager, &key("u")).await;
+    let web = settings(&[("application_name", "'web'")]);
+    release_with(conn, web.clone()).await;
+    assert!(mock.queries().is_empty(), "nothing to reset");
+    let Checkout::Idle(conn) = manager.checkout(&key("u")).await.unwrap() else {
+        panic!("expected an idle connection");
+    };
+    assert_eq!(conn.settings, web);
+}
+
+#[tokio::test]
+async fn reset_query_clears_tracked_settings() {
+    let mock = MockPg::start().await;
+    // Session mode runs server_reset_query (DISCARD ALL by default) on release.
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"session\"", ""));
+    let conn = checkout_connected(&manager, &key("u")).await;
+    release_with(conn, settings(&[("application_name", "'web'")])).await;
+    assert_eq!(mock.queries(), ["DISCARD ALL"]);
+    let Checkout::Idle(conn) = manager.checkout(&key("u")).await.unwrap() else {
+        panic!("expected an idle connection");
+    };
+    assert!(conn.settings.is_empty());
 }

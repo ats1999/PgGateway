@@ -33,6 +33,7 @@ mod health;
 mod pool;
 mod pool_config;
 mod read_routing;
+mod session_settings;
 mod statement_detector;
 mod startup_parse;
 

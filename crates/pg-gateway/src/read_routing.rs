@@ -136,14 +136,14 @@ impl ReadRouter {
 }
 
 /// Statement name and SQL of a `Parse` message.
-fn parse_message(frame: &[u8]) -> Option<(&str, &str)> {
+pub(crate) fn parse_message(frame: &[u8]) -> Option<(&str, &str)> {
     let (name, next) = cstring(frame, 5)?;
     let (sql, _) = cstring(frame, next)?;
     Some((name, sql))
 }
 
 /// The NUL-terminated UTF-8 string starting at `at`, and the offset just past it.
-fn cstring(frame: &[u8], at: usize) -> Option<(&str, usize)> {
+pub(crate) fn cstring(frame: &[u8], at: usize) -> Option<(&str, usize)> {
     let rest = frame.get(at..)?;
     let end = rest.iter().position(|b| *b == 0)?;
     let text = std::str::from_utf8(&rest[..end]).ok()?;
@@ -205,7 +205,7 @@ fn is_primary_function(name: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(crate) enum Token {
     /// Unquoted identifier or keyword, lowercased.
     Word(String),
     OpenParen,
@@ -215,15 +215,15 @@ enum Token {
     Other,
 }
 
-struct Tokens {
-    tokens: Vec<Token>,
-    hinted_primary: bool,
+pub(crate) struct Tokens {
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) hinted_primary: bool,
 }
 
 /// Just enough of PostgreSQL's lexer to find words outside literals and comments. `None` for
 /// anything it can't lex with confidence (unterminated quote or comment), which routes to the
 /// primary.
-fn tokenize(sql: &str) -> Option<Tokens> {
+pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut hinted_primary = false;
