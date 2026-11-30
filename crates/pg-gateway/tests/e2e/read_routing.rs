@@ -12,91 +12,19 @@
 //! - the gateway: admin console `pools` rows per target (`primary`, `replica[<i>]`);
 //! - Postgres: each instance's statement log.
 
-use std::time::{Duration, Instant};
-
-use anyhow::{bail, ensure, Context, Result};
-use hcl::Value;
+use anyhow::{ensure, Context, Result};
 
 use super::setup::{
-    admin::{self, PoolState},
+    admin,
     client::GatewayClient,
-    config::{hcl_value, with_pool_config, with_settings, SINGLE_PRIMARY},
+    config::{hcl_value, with_settings},
+    replicas::{
+        hold, instances_that_ran, on_every_instance, pool_at, routing_config, terminate_on,
+        who_answers, PRIMARY, WHO,
+    },
     runner,
-    test_context::TestContext,
-    wait::{wait_until, WAIT},
+    wait::wait_until,
 };
-
-const PRIMARY: &str = "postgres";
-const WHO: &str = "current_setting('cluster_name')";
-
-/// Fixture with `replica_hosts` (`replica0`, …) in transaction mode (replicas need it), plus
-/// `overrides` on the database's `pool_config`. Read routing is on whenever there are replicas.
-fn routing_config(replica_hosts: &[&str], overrides: &[(&str, Value)]) -> Result<String> {
-    let replicas = replica_hosts
-        .iter()
-        .map(|host| format!("{{ host = \"{host}\" }}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let config = with_settings(
-        SINGLE_PRIMARY,
-        &["databases", "pg_gateway_test"],
-        &[("replicas", hcl_value(&format!("[{replicas}]"))?)],
-    )?;
-    let mut settings = vec![
-        ("pool_mode", Value::from("transaction")),
-        ("query_wait_timeout_seconds", Value::from(2)),
-    ];
-    settings.extend(overrides.iter().cloned());
-    with_pool_config(&config, &settings)
-}
-
-/// Run `sql` on every instance directly (bypassing the gateway); replicas are read-only by
-/// default, so the session turns that off first.
-async fn on_every_instance(context: &TestContext, sql: &str) -> Result<()> {
-    for instance in std::iter::once(&context.postgres).chain(&context.replicas) {
-        let direct = GatewayClient::connect_to(&instance.connection_string()).await?;
-        // Separate statements: one multi-statement query is a single implicit transaction that
-        // has already started read-only.
-        direct.run("SET default_transaction_read_only = off").await?;
-        direct.run(sql).await?;
-        direct.close().await;
-    }
-    Ok(())
-}
-
-/// Which instance answered: `SELECT current_setting('cluster_name'), '<tag>'`.
-async fn who_answers(client: &GatewayClient, tag: &str) -> Result<String> {
-    let rows = client.run(&format!("SELECT {WHO}, '{tag}'")).await?;
-    rows.first().and_then(|r| r[0].clone()).context("no row")
-}
-
-/// Instance names (`postgres`, `replica<i>`) whose statement log contains exactly `sql`.
-/// Waits until at least one has logged it.
-async fn instances_that_ran(context: &TestContext, sql: &str) -> Result<Vec<String>> {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let mut found = Vec::new();
-        if context.postgres.statements().await?.iter().any(|s| s.sql == sql) {
-            found.push(PRIMARY.to_string());
-        }
-        for (i, replica) in context.replicas.iter().enumerate() {
-            if replica.statements().await?.iter().any(|s| s.sql == sql) {
-                found.push(format!("replica{i}"));
-            }
-        }
-        if !found.is_empty() {
-            return Ok(found);
-        }
-        if Instant::now() > deadline {
-            bail!("no instance logged `{sql}`");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-async fn pool_at(context: &TestContext, target: &str) -> Result<PoolState> {
-    admin::pool_state_at(&context.gateway, None, target).await
-}
 
 // ── routing decisions ──────────────────────────────────────────────────────────────────
 
@@ -248,30 +176,6 @@ async fn read_routing_routes_extended_protocol_queries_and_prepared_statements()
 
 // ── replica selection: fewest active queries ──────────────────────────────────────────
 
-/// Start `sql` (a long read) from `client` in the background; it holds a replica connection
-/// until [`terminate_on`] ends it.
-fn hold(client: GatewayClient, sql: &'static str) -> tokio::task::JoinHandle<Result<()>> {
-    tokio::spawn(async move {
-        let result = client.run(sql).await.map(|_| ());
-        client.close().await;
-        result
-    })
-}
-
-/// End every backend on `replica` running a statement that starts with `prefix` (real
-/// backend termination, from a direct connection).
-async fn terminate_on(context: &TestContext, replica: usize, prefix: &str) -> Result<()> {
-    let direct = GatewayClient::connect_to(&context.replicas[replica].connection_string()).await?;
-    direct
-        .run(&format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE query LIKE '{prefix}%' AND pid <> pg_backend_pid()"
-        ))
-        .await?;
-    direct.close().await;
-    Ok(())
-}
-
 #[tokio::test]
 async fn reads_go_to_the_replica_with_the_fewest_active_queries() -> Result<()> {
     let config = routing_config(&["replica0", "replica1"], &[])?;
@@ -347,22 +251,20 @@ async fn fewest_active_queries_counts_every_users_queries_on_a_replica() -> Resu
 #[tokio::test]
 async fn read_routing_falls_back_to_the_primary_when_no_replica_is_reachable() -> Result<()> {
     // `replica-down` is configured but no such host exists on the test network.
-    let config = routing_config(&["replica-down"], &[
-        ("server_login_retry_seconds", Value::from(60)),
-        ("server_connect_timeout_seconds", Value::from(2)),
-    ])?;
+    let config = routing_config(&["replica-down"], &[])?;
     runner::run_with_replicas("read_routing_falls_back_to_the_primary_when_no_replica_is_reachable", &config, 0, |context| async move {
+        // The health check (from startup, every second) marks it down.
+        let rows = wait_until("replica marked down", || admin::replicas(&context.gateway), |r| r.len() == 1 && !r[0].healthy).await?;
+        ensure!(rows[0].last_error.is_some(), "{rows:?}");
+
+        // Reads go to the primary without even trying the replica.
         let client = GatewayClient::connect(&context).await?;
-
-        // First read: the replica connect fails, the read is served by the primary.
-        ensure!(who_answers(&client, "fallback").await? == PRIMARY);
+        for tag in ["fallback-1", "fallback-2"] {
+            ensure!(who_answers(&client, tag).await? == PRIMARY);
+            ensure!(instances_that_ran(&context, &format!("SELECT {WHO}, '{tag}'")).await? == [PRIMARY]);
+        }
         let replica = pool_at(&context, "replica[0]").await?;
-        ensure!(replica.login_failures == 1 && replica.connections_opened == 0, "{replica:?}");
-
-        // While the replica is in login backoff it isn't even tried.
-        ensure!(who_answers(&client, "during-backoff").await? == PRIMARY);
-        ensure!(pool_at(&context, "replica[0]").await?.login_failures == 1);
-        ensure!(instances_that_ran(&context, &format!("SELECT {WHO}, 'during-backoff'")).await? == [PRIMARY]);
+        ensure!(replica.connections_opened == 0 && replica.login_failures == 0, "{replica:?}");
         client.close().await;
         Ok(())
     })

@@ -18,13 +18,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 pub use key::PoolKey;
 
 use crate::config::{GatewayConfig, PoolMode, UpstreamTarget};
 use crate::connection::ServerConnection;
 use crate::pool_config::ResolvedPoolSettings;
+use crate::health::{self, ProbeTarget, ReplicaHealth};
 use crate::read_routing::{replica_order, ReplicaStatus};
 
 /// How long a waiting client re-checks pool state even without a wake-up (safety net).
@@ -83,6 +84,10 @@ pub struct PoolStats {
     pub closed_reset_failed: AtomicU64,
     pub closed_in_transaction: AtomicU64,
     pub closed_evicted: AtomicU64,
+    /// Idle connections found closed by the server (or with unexpected data) and discarded.
+    pub closed_dead: AtomicU64,
+    /// Idle connections closed because their replica was marked down.
+    pub closed_replica_down: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -251,6 +256,7 @@ impl UserDatabasePool {
         ReplicaStatus {
             index,
             in_backoff: self.login_retry_at(&state).is_some(),
+            healthy: true,
             active: 0,
             has_idle: !state.idle.is_empty(),
         }
@@ -274,11 +280,15 @@ impl UserDatabasePool {
         let mut expired = Vec::new();
         let outcome = {
             let mut state = self.state.lock().unwrap();
-            // Most recently used first; expired entries found on the way are closed.
+            // Most recently used first; expired or dead entries found on the way are closed.
             let mut picked = None;
             while let Some(entry) = state.idle.pop() {
                 if self.is_idle_expired(&entry) {
-                    expired.push(entry.stream);
+                    expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                    continue;
+                }
+                if health::is_dead(&entry.stream) {
+                    expired.push((entry.stream, &self.stats.closed_dead));
                     continue;
                 }
                 picked = Some(entry);
@@ -313,10 +323,20 @@ impl UserDatabasePool {
                 }))
             }
         };
-        for stream in expired {
-            self.close(stream, &self.stats.closed_idle_timeout);
+        for (stream, reason) in expired {
+            self.close(stream, reason);
         }
         outcome
+    }
+
+    /// Close every idle connection (its instance went down); returns how many.
+    fn close_all_idle(&self, reason: &AtomicU64) -> usize {
+        let idle: Vec<IdleEntry> = std::mem::take(&mut self.state.lock().unwrap().idle);
+        let closed = idle.len();
+        for entry in idle {
+            self.close(entry.stream, reason);
+        }
+        closed
     }
 
     fn checked_out(
@@ -351,13 +371,15 @@ impl UserDatabasePool {
 
     /// Close idle connections past `server_idle_timeout`.
     pub fn prune_idle(&self) -> usize {
-        let expired: Vec<TcpStream> = {
+        let expired: Vec<(TcpStream, &AtomicU64)> = {
             let mut state = self.state.lock().unwrap();
             let mut keep = Vec::with_capacity(state.idle.len());
             let mut expired = Vec::new();
             for entry in state.idle.drain(..) {
                 if self.is_idle_expired(&entry) {
-                    expired.push(entry.stream);
+                    expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                } else if health::is_dead(&entry.stream) {
+                    expired.push((entry.stream, &self.stats.closed_dead));
                 } else {
                     keep.push(entry);
                 }
@@ -366,8 +388,8 @@ impl UserDatabasePool {
             expired
         };
         let pruned = expired.len();
-        for stream in expired {
-            self.close(stream, &self.stats.closed_idle_timeout);
+        for (stream, reason) in expired {
+            self.close(stream, reason);
         }
         if pruned > 0 {
             debug!(
@@ -375,7 +397,7 @@ impl UserDatabasePool {
                 database = %self.key.database,
                 target = %self.key.target,
                 pruned,
-                "pool: closed idle connections past server_idle_timeout"
+                "pool: closed idle connections past server_idle_timeout or closed by the server"
             );
         }
         pruned
@@ -663,6 +685,8 @@ pub struct PoolSnapshot {
     pub closed_reset_failed: u64,
     pub closed_in_transaction: u64,
     pub closed_evicted: u64,
+    pub closed_dead: u64,
+    pub closed_replica_down: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -676,15 +700,135 @@ pub struct PoolManager {
     config: Arc<GatewayConfig>,
     pools: Mutex<HashMap<PoolKey, Arc<UserDatabasePool>>>,
     databases: StdMutex<HashMap<String, Arc<DatabaseState>>>,
+    /// Health of every configured replica, by `(database, replica index)`. Fixed at startup.
+    replica_health: HashMap<(String, usize), Arc<ReplicaHealth>>,
+}
+
+/// One replica's health, for the admin console.
+#[derive(Debug, Clone)]
+pub struct ReplicaHealthRow {
+    pub database: String,
+    pub replica: usize,
+    pub upstream: String,
+    pub health: health::HealthSnapshot,
 }
 
 impl PoolManager {
     pub fn new(config: Arc<GatewayConfig>) -> Arc<Self> {
+        let replica_health = config
+            .databases
+            .iter()
+            .filter(|(name, _)| **name != config.admin_database)
+            .flat_map(|(name, cluster)| {
+                (0..cluster.replicas.len())
+                    .map(move |index| ((name.clone(), index), Arc::new(ReplicaHealth::new())))
+            })
+            .collect();
         Arc::new(Self {
             config,
             pools: Mutex::new(HashMap::new()),
             databases: StdMutex::new(HashMap::new()),
+            replica_health,
         })
+    }
+
+    /// Health of replica `index` of `database` (`None` if there is no such replica).
+    pub fn replica_health(&self, database: &str, index: usize) -> Option<&Arc<ReplicaHealth>> {
+        self.replica_health.get(&(database.to_string(), index))
+    }
+
+    /// Stop routing to this replica until a health check passes, and drop its idle
+    /// connections.
+    pub async fn mark_replica_down(&self, database: &str, index: usize, error: &str) {
+        if let Some(health) = self.replica_health(database, index) {
+            if health.mark_down(error) {
+                warn!(database, replica = index, "replica marked down: {error}");
+                self.close_idle_on_replica(database, index).await;
+            }
+        }
+    }
+
+    /// Close idle connections of every pool (all users) on one replica.
+    async fn close_idle_on_replica(&self, database: &str, index: usize) {
+        let pools: Vec<Arc<UserDatabasePool>> = self
+            .pools
+            .lock()
+            .await
+            .values()
+            .filter(|p| p.key.database == database && p.key.target == UpstreamTarget::Replica(index))
+            .cloned()
+            .collect();
+        for pool in pools {
+            pool.close_all_idle(&pool.stats.closed_replica_down);
+        }
+    }
+
+    /// Who the health probe logs in as: the database's first userlist user (`None` when the
+    /// userlist is empty; nobody can connect then anyway).
+    fn probe_target(&self, database: &str, index: usize) -> Option<ProbeTarget> {
+        let cluster = self.config.databases.get(database)?;
+        let user = cluster.userlist.first()?;
+        Some(ProbeTarget {
+            upstream: cluster.replicas.get(index)?.upstream_addr(),
+            user: user.name.clone(),
+            database: cluster.dbname.clone().unwrap_or_else(|| database.to_string()),
+            password: user.password.clone(),
+        })
+    }
+
+    /// Start one health-check task per replica (see [`crate::health`]).
+    pub fn spawn_health_checks(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tasks = Vec::new();
+        for ((database, index), health) in &self.replica_health {
+            let Some(target) = self.probe_target(database, *index) else {
+                continue;
+            };
+            let manager = Arc::clone(self);
+            let health = Arc::clone(health);
+            let (database, index) = (database.clone(), *index);
+            tasks.push(tokio::spawn(async move {
+                let mut conn = None;
+                let mut ticker = tokio::time::interval(health::HEALTH_CHECK_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    match health::probe(&target, &mut conn).await {
+                        Ok(()) => {
+                            if health.check_passed() {
+                                info!(database = %database, replica = index, "replica is up again");
+                            }
+                        }
+                        Err(error) => {
+                            let error = format!("{error:#}");
+                            if health.check_failed(&error) {
+                                warn!(database = %database, replica = index, "replica marked down: {error}");
+                                manager.close_idle_on_replica(&database, index).await;
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        tasks
+    }
+
+    /// Every replica's health, ordered by database and index.
+    pub fn replica_health_rows(&self) -> Vec<ReplicaHealthRow> {
+        let mut rows: Vec<ReplicaHealthRow> = self
+            .replica_health
+            .iter()
+            .map(|((database, index), health)| ReplicaHealthRow {
+                database: database.clone(),
+                replica: *index,
+                upstream: self
+                    .config
+                    .upstream_addr(database, UpstreamTarget::Replica(*index))
+                    .unwrap_or_default(),
+                health: health.snapshot(),
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.database, a.replica).cmp(&(&b.database, b.replica)));
+        rows
     }
 
     fn database_state(&self, database: &str) -> anyhow::Result<Arc<DatabaseState>> {
@@ -819,7 +963,9 @@ impl PoolManager {
         let mut statuses = Vec::with_capacity(count);
         for index in 0..count {
             let key = PoolKey::for_target(user, database, UpstreamTarget::Replica(index));
-            statuses.push(self.pool_for(key).await?.replica_status(index));
+            let mut status = self.pool_for(key).await?.replica_status(index);
+            status.healthy = self.replica_health(database, index).is_none_or(|h| h.is_healthy());
+            statuses.push(status);
         }
         {
             let pools = self.pools.lock().await;
@@ -929,6 +1075,8 @@ impl PoolManager {
                 closed_reset_failed: load(&stats.closed_reset_failed),
                 closed_in_transaction: load(&stats.closed_in_transaction),
                 closed_evicted: load(&stats.closed_evicted),
+                closed_dead: load(&stats.closed_dead),
+                closed_replica_down: load(&stats.closed_replica_down),
             });
         }
         out

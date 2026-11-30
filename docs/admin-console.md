@@ -101,6 +101,8 @@ psql -h 127.0.0.1 -p 6432 -U postgres -d pg_gateway -c "SHOW POOLS;"
 | `closed_reset_failed` | Closed because `server_reset_query` failed. |
 | `closed_in_transaction` | Released mid-transaction (client left or timed out) and closed. |
 | `closed_evicted` | Closed to make room under `max_db_connections`. |
+| `closed_dead` | Idle connections the server had closed (or that received data while idle, e.g. a terminated backend's FATAL), discarded at checkout or by the 1s maintenance sweep. |
+| `closed_replica_down` | Idle connections closed because their replica was marked down by its health check. |
 
 Every `closed_*` and count column is cumulative since gateway start.
 
@@ -148,6 +150,30 @@ psql -h 127.0.0.1 -p 6432 -U postgres -d pg_gateway -c "SHOW POOL_CONFIG;"
 | `source` | Winning layer: `default`, `pool_defaults`, `database`, `primary`, `replica[i]`, or `user`. |
 
 Equivalent SQL: `SELECT * FROM pool_config ORDER BY database, target, user, setting`. `SHOW CONFIG` is an alias.
+
+---
+
+### `SHOW REPLICAS`
+
+Health of every configured replica (see [configuration.md](configuration.md#replica-health-and-failover)).
+
+```bash
+psql -h 127.0.0.1 -p 6432 -U postgres -d pg_gateway -c "SHOW REPLICAS;"
+```
+
+| Column | Description |
+|--------|-------------|
+| `database` | Logical database. |
+| `replica` | Index in the database's `replicas` list. |
+| `upstream` | `host:port`. |
+| `healthy` | `1`: reads may be routed to it; `0`: skipped until a health check passes. |
+| `checks` | Health checks run since gateway start. |
+| `failures` | Failed health checks. |
+| `read_retries` | Reads that lost their connection to this replica before any reply and were retried elsewhere. |
+| `last_error` | Most recent failure (kept after recovery), or empty. |
+| `state_seconds` | Seconds in the current state (healthy or not). |
+
+Equivalent SQL: `SELECT * FROM replicas ORDER BY database, replica`.
 
 ## Direct `SELECT` examples
 

@@ -57,7 +57,21 @@ CREATE TABLE IF NOT EXISTS pools (
     closed_reset_failed INTEGER NOT NULL,
     closed_in_transaction INTEGER NOT NULL,
     closed_evicted INTEGER NOT NULL,
+    closed_dead INTEGER NOT NULL,
+    closed_replica_down INTEGER NOT NULL,
     PRIMARY KEY (database, user, target)
+);
+CREATE TABLE IF NOT EXISTS replicas (
+    database TEXT NOT NULL,
+    replica INTEGER NOT NULL,
+    upstream TEXT NOT NULL,
+    healthy INTEGER NOT NULL,
+    checks INTEGER NOT NULL,
+    failures INTEGER NOT NULL,
+    read_retries INTEGER NOT NULL,
+    last_error TEXT,
+    state_seconds REAL NOT NULL,
+    PRIMARY KEY (database, replica)
 );
 CREATE TABLE IF NOT EXISTS clients (
     client_id INTEGER PRIMARY KEY,
@@ -107,7 +121,7 @@ impl AdminStore {
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        for table in ["databases", "pools", "clients", "pool_config"] {
+        for table in ["databases", "pools", "clients", "pool_config", "replicas"] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
 
@@ -177,9 +191,10 @@ impl AdminStore {
                     server_idle_timeout_seconds, target, connecting_count, waiting_count,
                     login_backoff_seconds, checkouts, waits, wait_timeouts, connections_opened,
                     login_failures, closed_idle_timeout, closed_max_idle, closed_check_failed,
-                    closed_reset_failed, closed_in_transaction, closed_evicted
+                    closed_reset_failed, closed_in_transaction, closed_evicted, closed_dead,
+                    closed_replica_down
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
-                          ?21,?22,?23,?24,?25,?26)",
+                          ?21,?22,?23,?24,?25,?26,?27,?28)",
                 rusqlite::params![
                     snap.database,
                     snap.user,
@@ -210,6 +225,27 @@ impl AdminStore {
                     count(snap.closed_reset_failed),
                     count(snap.closed_in_transaction),
                     count(snap.closed_evicted),
+                    count(snap.closed_dead),
+                    count(snap.closed_replica_down),
+                ],
+            )?;
+        }
+
+        for row in pools.replica_health_rows() {
+            tx.execute(
+                "INSERT INTO replicas (database, replica, upstream, healthy, checks, failures,
+                                       read_retries, last_error, state_seconds)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                rusqlite::params![
+                    row.database,
+                    row.replica as i64,
+                    row.upstream,
+                    i64::from(row.health.healthy),
+                    count(row.health.checks),
+                    count(row.health.failures),
+                    count(row.health.read_retries),
+                    row.health.last_error,
+                    row.health.state_seconds,
                 ],
             )?;
         }
@@ -304,6 +340,7 @@ pub fn normalize_admin_sql(sql: &str) -> String {
         "SHOW POOLS" => "SELECT * FROM pools ORDER BY database, user".to_string(),
         "SHOW CLIENTS" => "SELECT * FROM clients ORDER BY client_id".to_string(),
         "SHOW DATABASES" => "SELECT * FROM databases ORDER BY name".to_string(),
+        "SHOW REPLICAS" => "SELECT * FROM replicas ORDER BY database, replica".to_string(),
         "SHOW POOL_CONFIG" | "SHOW CONFIG" => {
             "SELECT * FROM pool_config ORDER BY database, target, user, setting".to_string()
         }
@@ -335,6 +372,14 @@ fn row_to_cells(row: &Row<'_>, col_count: usize) -> anyhow::Result<Vec<Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_replicas_maps_to_select() {
+        assert_eq!(
+            normalize_admin_sql("show replicas;"),
+            "SELECT * FROM replicas ORDER BY database, replica"
+        );
+    }
 
     #[test]
     fn show_pools_maps_to_select() {

@@ -12,7 +12,8 @@ use super::*;
 use crate::config::GatewayConfig;
 
 /// Mock upstream: trust auth, answers every simple query with `CommandComplete` +
-/// `ReadyForQuery`, or with an `ErrorResponse` when the SQL contains `fail`.
+/// `ReadyForQuery`, or with an `ErrorResponse` when the SQL contains `fail`; closes the
+/// connection without answering when it contains `hangup`.
 struct MockPg {
     addr: String,
     accepted: Arc<AtomicUsize>,
@@ -65,6 +66,9 @@ async fn serve_mock(mut socket: TcpStream) {
             continue;
         }
         let sql = String::from_utf8_lossy(&msg.raw[5..]).to_lowercase();
+        if sql.contains("hangup") {
+            return;
+        }
         if sql.contains("slow") {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
@@ -544,4 +548,137 @@ async fn warm_up_with_wrong_password_opens_nothing_and_backs_off() {
     assert_eq!(pool.total_count(), 0, "failed logins must release their slots");
     let logins = logins.lock().unwrap().clone();
     assert!(!logins.is_empty() && logins.iter().all(|(_, ok)| !ok), "{logins:?}");
+}
+
+// ── dead connections and replica health ────────────────────────────────────────────────
+
+/// Make the mock close this checked-out connection, then put it back in the idle list as if
+/// it were healthy (transaction mode: no reset query on release).
+async fn release_after_server_hangs_up(mut conn: PooledServerConnection) {
+    let mut stream = conn.take_stream();
+    stream.write_all(&backend(b'Q', b"hangup\0")).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !crate::health::is_dead(&stream) {
+        assert!(Instant::now() < deadline, "mock never closed the connection");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    conn.release(stream).await;
+}
+
+#[tokio::test]
+async fn idle_connection_closed_by_the_server_is_not_handed_out() {
+    let mock = MockPg::start().await;
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"transaction\"", ""));
+    let conn = checkout_connected(&manager, &key("u")).await;
+    release_after_server_hangs_up(conn).await;
+    let pool = manager.pool_for(key("u")).await.unwrap();
+    assert_eq!(pool.idle_count(), 1, "still looks idle until checked");
+
+    // The dead entry is discarded and a fresh connection is opened instead.
+    assert!(matches!(manager.checkout(&key("u")).await.unwrap(), Checkout::Connect(_)));
+    assert_eq!(pool.stats().closed_dead.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.idle_count(), 0);
+}
+
+#[tokio::test]
+async fn maintenance_sweeps_dead_idle_connections() {
+    let mock = MockPg::start().await;
+    let manager = PoolManager::new(config(&mock, "pool_mode = \"transaction\"", ""));
+    let conn = checkout_connected(&manager, &key("u")).await;
+    release_after_server_hangs_up(conn).await;
+    let pool = manager.pool_for(key("u")).await.unwrap();
+    assert_eq!(pool.prune_idle(), 1);
+    assert_eq!(pool.idle_count(), 0);
+    assert_eq!(pool.stats().closed_dead.load(Ordering::Relaxed), 1);
+    assert_eq!(db_connections(&manager), 0, "slot freed");
+}
+
+/// Primary and replica 0 on mocks (`replica_port` overrides the replica's port).
+fn replica_config(primary: &MockPg, replica_port: u16) -> Arc<GatewayConfig> {
+    let hcl = format!(
+        r#"
+databases = {{
+  db = {{
+    primary = {{ host = "127.0.0.1", port = {p} }}
+    replicas = [{{ host = "127.0.0.1", port = {replica_port} }}]
+    pool_config = {{ pool_mode = "transaction" }}
+    userlist = [{{ name = "u", password = "pw" }}]
+  }}
+}}
+"#,
+        p = primary.port(),
+    );
+    Arc::new(GatewayConfig::from_hcl_str(&hcl).expect("config"))
+}
+
+async fn wait_long_for(condition: impl Fn() -> bool) {
+    // Health checks run every second: give them a few rounds.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition not reached in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn health_check_marks_an_unreachable_replica_down_and_routing_skips_it() {
+    let primary = MockPg::start().await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let manager = PoolManager::new(replica_config(&primary, closed_port));
+    let health = Arc::clone(manager.replica_health("db", 0).unwrap());
+    assert!(health.is_healthy(), "routable until a check says otherwise");
+    assert_eq!(manager.replica_candidates("u", "db").await.unwrap(), [UpstreamTarget::Replica(0)]);
+
+    let tasks = manager.spawn_health_checks();
+    wait_long_for(|| !health.is_healthy()).await;
+    let snapshot = health.snapshot();
+    assert!(snapshot.checks >= 1 && snapshot.failures >= 1, "{snapshot:?}");
+    assert!(snapshot.last_error.is_some());
+    assert!(manager.replica_candidates("u", "db").await.unwrap().is_empty(), "skipped");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn health_check_brings_a_replica_back_up() {
+    let primary = MockPg::start().await;
+    let replica = MockPg::start().await;
+    let manager = PoolManager::new(replica_config(&primary, replica.port()));
+    let health = Arc::clone(manager.replica_health("db", 0).unwrap());
+    manager.mark_replica_down("db", 0, "connection refused").await;
+    assert!(!health.is_healthy());
+
+    let tasks = manager.spawn_health_checks();
+    wait_long_for(|| health.is_healthy()).await;
+    assert_eq!(manager.replica_candidates("u", "db").await.unwrap(), [UpstreamTarget::Replica(0)]);
+    // One persistent probe connection, reused across checks.
+    let checks = health.snapshot().checks;
+    wait_long_for(|| health.snapshot().checks >= checks + 2).await;
+    assert_eq!(replica.accepted(), 1, "the probe keeps its connection");
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn marking_a_replica_down_closes_its_idle_connections() {
+    let primary = MockPg::start().await;
+    let replica = MockPg::start().await;
+    let manager = PoolManager::new(replica_config(&primary, replica.port()));
+    let on_replica = PoolKey::for_target("u", "db", UpstreamTarget::Replica(0));
+    let conn = checkout_connected(&manager, &on_replica).await;
+    release(conn).await;
+    let pool = manager.pool_for(on_replica).await.unwrap();
+    assert_eq!(pool.idle_count(), 1);
+
+    manager.mark_replica_down("db", 0, "boom").await;
+    assert_eq!(pool.idle_count(), 0);
+    assert_eq!(pool.stats().closed_replica_down.load(Ordering::Relaxed), 1);
+    // Marking it down again changes nothing.
+    manager.mark_replica_down("db", 0, "boom").await;
+    assert_eq!(pool.stats().closed_replica_down.load(Ordering::Relaxed), 1);
+    assert_eq!(manager.replica_health("db", 0).unwrap().snapshot().failures, 2);
 }

@@ -351,6 +351,8 @@ pub struct ReplicaStatus {
     pub index: usize,
     /// This client's pool on the replica is in `server_login_retry` backoff: skipped.
     pub in_backoff: bool,
+    /// The replica passed its last health check (see `health.rs`): unhealthy ones are skipped.
+    pub healthy: bool,
     /// Server connections in use on this replica right now, across every user's pool of the
     /// database: the queries it is running.
     pub active: u32,
@@ -359,9 +361,11 @@ pub struct ReplicaStatus {
 }
 
 /// Replicas to try, best first: fewest active queries; on a tie, one with an idle connection
-/// (reuse instead of opening one), then config order. Replicas in login backoff are left out.
+/// (reuse instead of opening one), then config order. Unhealthy replicas and replicas in login
+/// backoff are left out.
 pub fn replica_order(replicas: &[ReplicaStatus]) -> Vec<UpstreamTarget> {
-    let mut candidates: Vec<&ReplicaStatus> = replicas.iter().filter(|r| !r.in_backoff).collect();
+    let mut candidates: Vec<&ReplicaStatus> =
+        replicas.iter().filter(|r| r.healthy && !r.in_backoff).collect();
     candidates.sort_by_key(|r| (r.active, !r.has_idle, r.index));
     candidates.into_iter().map(|r| UpstreamTarget::Replica(r.index)).collect()
 }
@@ -541,7 +545,15 @@ mod tests {
     }
 
     fn status(index: usize, active: u32, has_idle: bool, in_backoff: bool) -> ReplicaStatus {
-        ReplicaStatus { index, in_backoff, active, has_idle }
+        ReplicaStatus { index, in_backoff, healthy: true, active, has_idle }
+    }
+
+    #[test]
+    fn unhealthy_replicas_are_skipped_even_when_idle() {
+        let mut down = status(0, 0, true, false);
+        down.healthy = false;
+        assert_eq!(replica_order(&[down, status(1, 7, false, false)]), [r(1)]);
+        assert!(replica_order(&[down]).is_empty(), "no healthy replica: caller uses the primary");
     }
 
     const fn r(i: usize) -> UpstreamTarget {

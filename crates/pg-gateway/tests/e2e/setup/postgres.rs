@@ -86,7 +86,19 @@ impl TestPostgres {
             .start()
             .await?;
 
-        let port = container.get_host_port_ipv4(5432).await?;
+        // Under load Docker can report the container ready before its port mapping exists:
+        // poll for it (deadline only matters when something is really wrong).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let port = loop {
+            match container.get_host_port_ipv4(5432).await {
+                Ok(port) => break port,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    let _ = error;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
 
         Ok(Self {
             _container: container,
@@ -106,6 +118,28 @@ impl TestPostgres {
             "host={} port={} user={} password={} dbname={}",
             self.host, self.port, self.username, self.password, self.database,
         )
+    }
+
+    /// Kill the server immediately (`docker stop -t 0`): its connections drop, like a crashed
+    /// host. Note: after [`TestPostgres::start_again`] the host port can change, so don't use
+    /// [`TestPostgres::connection_string`] on a restarted instance.
+    pub async fn stop(&self) -> anyhow::Result<()> {
+        Ok(self._container.stop_with_timeout(Some(0)).await?)
+    }
+
+    /// Start a stopped server again (same data directory, same name on the network).
+    pub async fn start_again(&self) -> anyhow::Result<()> {
+        Ok(self._container.start().await?)
+    }
+
+    /// Freeze every process (`docker pause`): connections stay open but nothing answers, like a
+    /// hung host.
+    pub async fn pause(&self) -> anyhow::Result<()> {
+        Ok(self._container.pause().await?)
+    }
+
+    pub async fn unpause(&self) -> anyhow::Result<()> {
+        Ok(self._container.unpause().await?)
     }
 
     /// Everything Postgres has logged so far (it logs to stderr).

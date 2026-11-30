@@ -4,6 +4,7 @@ pub mod config;
 pub mod gateway;
 pub mod pg_log;
 pub mod postgres;
+pub mod replicas;
 pub mod runner;
 pub mod test_context;
 pub mod wait;

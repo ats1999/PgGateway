@@ -39,6 +39,8 @@ pub struct PoolState {
     pub closed_check_failed: i64,
     pub checkouts: i64,
     pub login_failures: i64,
+    pub closed_dead: i64,
+    pub closed_replica_down: i64,
 }
 
 pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
@@ -57,7 +59,8 @@ pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &s
         gateway,
         &format!(
             "SELECT active_count, idle_count, waiting_count, wait_timeouts, connections_opened, \
-             closed_in_transaction, closed_check_failed, checkouts, login_failures \
+             closed_in_transaction, closed_check_failed, checkouts, login_failures, closed_dead, \
+             closed_replica_down \
              FROM pools WHERE database = 'pg_gateway_test' AND target = '{target}'{user_filter}"
         ),
     )
@@ -79,6 +82,8 @@ pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &s
         closed_check_failed: n(6)?,
         checkouts: n(7)?,
         login_failures: n(8)?,
+        closed_dead: n(9)?,
+        closed_replica_down: n(10)?,
     })
 }
 
@@ -91,4 +96,39 @@ pub async fn client_states(gateway: &TestGateway) -> Result<Vec<String>> {
     )
     .await?;
     Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
+}
+
+/// One row of `SHOW REPLICAS` for `pg_gateway_test`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplicaRow {
+    pub replica: i64,
+    pub healthy: bool,
+    pub checks: i64,
+    pub failures: i64,
+    pub read_retries: i64,
+    pub last_error: Option<String>,
+}
+
+pub async fn replicas(gateway: &TestGateway) -> Result<Vec<ReplicaRow>> {
+    let rows = rows(
+        gateway,
+        "SELECT replica, healthy, checks, failures, read_retries, last_error FROM replicas \
+         WHERE database = 'pg_gateway_test' ORDER BY replica",
+    )
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let n = |i: usize| -> Result<i64> {
+                row[i].as_deref().unwrap_or("0").parse().context("numeric replicas column")
+            };
+            Ok(ReplicaRow {
+                replica: n(0)?,
+                healthy: n(1)? == 1,
+                checks: n(2)?,
+                failures: n(3)?,
+                read_retries: n(4)?,
+                last_error: row[5].clone(),
+            })
+        })
+        .collect()
 }

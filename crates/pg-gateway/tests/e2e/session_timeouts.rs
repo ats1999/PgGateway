@@ -29,8 +29,10 @@ async fn idle_transaction_timeout_disconnects_client_and_closes_server_connectio
     runner::run("idle_transaction_timeout_disconnects_client_and_closes_server_connection", &config, |context| async move {
         let client = GatewayClient::connect(&context).await?;
         client.run("BEGIN").await?;
-        let pid = client.pid("in-tx").await?;
+        // Taken before the last statement is sent: the gateway starts its idle timer when that
+        // statement's reply arrives from Postgres, which is later.
         let idle_from = Instant::now();
+        let pid = client.pid("in-tx").await?;
 
         // The gateway ends the session on its own and says why.
         let reason = client.disconnect_reason().await?;

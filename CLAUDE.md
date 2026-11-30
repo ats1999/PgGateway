@@ -20,6 +20,7 @@ crates/pg-gateway/src/
   pool_config.rs            PoolSettings, layered merge, provenance (which layer won), resolved values
   statement_detector.rs     transaction/statement detection used by transaction & statement modes
   read_routing.rs           read/write split: SQL classifier, prepared-statement pinning, replica order
+  health.rs                 replica health checks (1s probe), dead idle-connection detection, in-flight read failover rules
   admin/                    virtual admin DB (`pg_gateway`): SQLite-backed store, SHOW → SELECT mapping, wire output
 docs/                       configuration.md, admin-console.md, pgbouncer-admin-comparison.md
 pg-gateway.example.hcl      annotated example config
@@ -94,7 +95,9 @@ HCL file from `PG_GATEWAY_CONFIG`. Reference: `docs/configuration.md`.
   (`needs_server_reset`).
 - Read routing is decided only when a transaction/statement-mode client has no server connection
   (`routed_checkout` in `gateway.rs`). Unknown → primary. Replica unreachable → next replica,
-  then primary. E2E replicas are independent Postgres instances with
+  then primary. Replicas marked down by the health probe (`health.rs`) are skipped; a routed simple
+  query whose replica connection dies before any reply is retried elsewhere. E2E replicas are
+  independent Postgres instances with
   `default_transaction_read_only = on` (`runner::run_with_replicas`), not streaming replicas.
 - Background maintenance runs every `MAINTENANCE_INTERVAL` (1s): idle timeout, `max_idle`,
   `min_pool_size` warm-up, login backoff (`server_login_retry`).

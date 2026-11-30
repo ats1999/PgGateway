@@ -115,7 +115,20 @@ There is nothing to turn on: if a database has `replicas`, reads are routed to t
 
 **Choosing a replica** (not configurable): the replica running the **fewest active queries** right now, counting server connections in use on it across every user's pool of the database. On a tie, a replica where this client's pool has an idle connection (it's reused instead of opening one), then config order. Replicas in `server_login_retry` backoff are skipped. A full replica pool makes the client wait like any pool (`query_wait_timeout_seconds`); reads don't spill to the primary because of load.
 
-**Fallback:** if a replica can't be reached (connect or login fails), the read goes to the next replica, then to the primary. Set `server_login_retry_seconds` so an unreachable replica is skipped for a while instead of being retried on every read.
+**Fallback:** if a replica can't be reached (connect or login fails), the read goes to the next replica, then to the primary. Replicas marked down by their health check are not tried at all (below).
+
+### Replica health and failover
+
+Built in and not configurable:
+
+- **Health checks.** The gateway keeps one connection to each replica, logged in as the database's first `userlist` user, and runs `SELECT 1` on it every second. Connect, login and query must finish within 2 seconds. One failed check marks the replica **down**: reads skip it, and its idle pooled connections are closed. The next passing check marks it **up** again. A replica that hangs (accepts connections but never answers) is caught by the 2-second limit. Only the health check decides: a failed connect for one client's read (which can be specific to that user) just moves that read to the next instance.
+- **No replica up:** reads go to the primary.
+- **Dead pooled connections** (primary and replicas): an idle connection the server has closed, or that received anything while idle (a terminated backend sends a FATAL first), is discarded instead of handed out, both at checkout and by the 1s maintenance sweep (`closed_dead` in `SHOW POOLS`).
+- **In-flight failover:** if a routed read loses its replica connection before the client has received anything (the server closed it, or sent a FATAL with SQLSTATE class `57P`, e.g. `pg_terminate_backend` or a shutdown), the gateway runs it again on another replica, then the primary. Only a single simple-protocol query is retried. Extended-protocol messages, writes, transactions, and reads that already returned data are never replayed; their client gets the error.
+
+The probe connections are extra: one per replica, not counted in `pool_size` or `max_db_connections`. `SHOW REPLICAS` on the admin console shows each replica's state, check and failure counts, retries, and last error ([admin-console.md](admin-console.md#show-replicas)).
+
+Promoting a replica when the **primary** fails is out of scope: use your HA tooling (Patroni, RDS, …) and point `primary` at the new address.
 
 ### Forcing a read to the primary
 

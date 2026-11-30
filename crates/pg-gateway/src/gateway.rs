@@ -32,6 +32,8 @@ pub struct Gateway {
     admin: Arc<AdminStore>,
     clients: Arc<ClientRegistry>,
     maintenance: StdMutex<Option<JoinHandle<()>>>,
+    /// One replica health-check task per replica (see `health.rs`).
+    health_checks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Gateway {
@@ -47,6 +49,7 @@ impl Gateway {
             admin,
             clients,
             maintenance: StdMutex::new(None),
+            health_checks: StdMutex::new(Vec::new()),
         }))
     }
 
@@ -75,12 +78,21 @@ impl Gateway {
         }
     }
 
+    /// Start replica health checks. Idempotent; [`Gateway::run`] calls it.
+    pub fn start_health_checks(&self) {
+        let mut tasks = self.health_checks.lock().unwrap();
+        if tasks.is_empty() {
+            *tasks = self.pools.spawn_health_checks();
+        }
+    }
+
     pub async fn run(self: &Arc<Self>) -> anyhow::Result<()> {
         let listener = TcpListener::bind(&self.config.listen)
             .await
             .with_context(|| format!("bind {}", self.config.listen))?;
         info!(listen = %self.config.listen, "pg-gateway listening");
         self.start_maintenance(MAINTENANCE_INTERVAL);
+        self.start_health_checks();
 
         loop {
             let (client, peer) = listener.accept().await.context("accept")?;
@@ -101,6 +113,9 @@ impl Gateway {
 impl Drop for Gateway {
     fn drop(&mut self) {
         if let Some(task) = self.maintenance.lock().unwrap().take() {
+            task.abort();
+        }
+        for task in self.health_checks.lock().unwrap().drain(..) {
             task.abort();
         }
     }
@@ -218,6 +233,9 @@ enum RelayOutcome {
     TimedOut(TcpStream),
     /// The upstream closed; nothing to release.
     ServerClosed,
+    /// A retryable routed read lost its replica connection before the client got anything;
+    /// run it again elsewhere. The client was not told.
+    RetryElsewhere,
 }
 
 /// Per-client session context.
@@ -399,6 +417,7 @@ pub async fn serve_connection(
                 None,
                 &mut router,
                 UpstreamTarget::Primary,
+                false,
             )
             .await?
         }
@@ -415,6 +434,7 @@ pub async fn serve_connection(
                 drop(checkout);
                 break;
             }
+            RelayOutcome::RetryElsewhere => unreachable!("handled where the leg is checked out"),
             RelayOutcome::ReleaseToPool(stream) => {
                 checkout.release(stream).await;
             }
@@ -448,31 +468,56 @@ pub async fn serve_connection(
         } else {
             Route::Primary
         };
-        let (target, upstream, next) = match routed_checkout(&session, route).await {
-            Ok(checked_out) => checked_out,
-            Err(error) => {
-                let code = if error.is::<CheckoutError>() {
-                    sqlstate::PROTOCOL_VIOLATION
-                } else {
-                    sqlstate::CANNOT_CONNECT_NOW
-                };
-                send_fatal(&mut client_write, code, &format!("{error:#}")).await;
-                return Err(error);
+        // Failover: a read whose replica connection dies before any reply is run again on
+        // another replica, then the primary; each failed instance is tried once.
+        let mut failed: Vec<UpstreamTarget> = Vec::new();
+        outcome = loop {
+            let (target, upstream, next) = match routed_checkout(&session, route, &failed).await {
+                Ok(checked_out) => checked_out,
+                Err(error) => {
+                    let code = if error.is::<CheckoutError>() {
+                        sqlstate::PROTOCOL_VIOLATION
+                    } else {
+                        sqlstate::CANNOT_CONNECT_NOW
+                    };
+                    send_fatal(&mut client_write, code, &format!("{error:#}")).await;
+                    return Err(error);
+                }
+            };
+            // Only a single simple-protocol query can be replayed as is.
+            let retryable = route == Route::Replica
+                && target != UpstreamTarget::Primary
+                && pending.first() == Some(&b'Q');
+            // Replaces (drops) the connection of a failed attempt, freeing its slot.
+            checkout = next;
+            let leg = relay(
+                &mut client_read,
+                &mut client_write,
+                &mut client_frames,
+                upstream,
+                &mut checkout,
+                &session,
+                Some(pending.clone()),
+                &mut router,
+                target,
+                retryable,
+            )
+            .await?;
+            match leg {
+                RelayOutcome::RetryElsewhere => {
+                    if let UpstreamTarget::Replica(index) = target {
+                        if let Some(health) =
+                            session.gateway.pools.replica_health(&session.identity.database, index)
+                        {
+                            health.note_read_retry();
+                        }
+                    }
+                    debug!(user = %session.identity.user, %target, "read lost its replica connection; retrying elsewhere");
+                    failed.push(target);
+                }
+                other => break other,
             }
         };
-        checkout = next;
-        outcome = relay(
-            &mut client_read,
-            &mut client_write,
-            &mut client_frames,
-            upstream,
-            &mut checkout,
-            &session,
-            Some(pending),
-            &mut router,
-            target,
-        )
-        .await?;
     }
 
     Ok(())
@@ -551,6 +596,7 @@ async fn first_checkout(
 async fn routed_checkout(
     session: &Session<'_>,
     route: Route,
+    failed: &[UpstreamTarget],
 ) -> anyhow::Result<(UpstreamTarget, TcpStream, PooledServerConnection)> {
     let target = match route {
         Route::Primary => UpstreamTarget::Primary,
@@ -561,7 +607,7 @@ async fn routed_checkout(
                 .pools
                 .replica_candidates(&session.identity.user, &session.identity.database)
                 .await?;
-            for target in candidates {
+            for target in candidates.into_iter().filter(|t| !failed.contains(t)) {
                 match next_checkout(session, target).await {
                     Ok((stream, conn)) => {
                         trace!(event = "read_routed", user = %session.identity.user, %target);
@@ -643,6 +689,7 @@ async fn relay(
     pending: Option<Bytes>,
     router: &mut ReadRouter,
     target: UpstreamTarget,
+    retryable: bool,
 ) -> anyhow::Result<RelayOutcome> {
     let limits = &session.limits;
     let pool_mode = limits.pool_mode;
@@ -658,11 +705,20 @@ async fn relay(
     let mut txn_started: Option<Instant> =
         (checkout.state == ConnectionState::InTransaction).then(Instant::now);
 
+    // A retryable leg may still be replayed elsewhere while nothing has reached the client and
+    // the client has sent nothing beyond the replayable first message.
+    let mut replayable = retryable;
+    // While replayable, the result's RowDescription is held back (Postgres sends it before the
+    // query has produced anything, and flushes it with a FATAL if the backend is terminated).
+    let mut held: Option<Bytes> = None;
+
     if let Some(frame) = pending {
-        server_write
-            .write_all(&frame)
-            .await
-            .context("forward to upstream")?;
+        if let Err(error) = server_write.write_all(&frame).await {
+            if replayable {
+                return Ok(RelayOutcome::RetryElsewhere);
+            }
+            return Err(error).context("forward to upstream");
+        }
         note_client_message(frame[0], &mut outstanding, &mut unsynced);
         router.observe(&frame, target);
         client_sent = true;
@@ -682,6 +738,7 @@ async fn relay(
             frame = client_frames.next(client_read) => {
                 match frame {
                     Ok(Some(frame)) if frame[0] != b'X' => {
+                        replayable = false;
                         server_write.write_all(&frame).await.context("forward to upstream")?;
                         note_client_message(frame[0], &mut outstanding, &mut unsynced);
                         router.observe(&frame, target);
@@ -698,11 +755,22 @@ async fn relay(
             frame = server_frames.next(&mut server_read) => {
                 let frame = match frame {
                     Ok(Some(frame)) => frame,
+                    Ok(None) | Err(_) if replayable => return Ok(RelayOutcome::RetryElsewhere),
                     Ok(None) | Err(_) => {
                         let _ = client_write.shutdown().await;
                         return Ok(RelayOutcome::ServerClosed);
                     }
                 };
+                if replayable && crate::health::is_retryable_failure(&frame) {
+                    return Ok(RelayOutcome::RetryElsewhere);
+                }
+                if replayable && frame[0] == b'T' && held.is_none() {
+                    held = Some(frame);
+                    continue;
+                }
+                if let Some(description) = held.take() {
+                    client_write.write_all(&description).await.context("forward to client")?;
+                }
                 let mut release = false;
                 if frame[0] == b'Z' {
                     outstanding = outstanding.saturating_sub(1);
@@ -727,6 +795,7 @@ async fn relay(
                             && should_release_upstream(pool_mode, status);
                     }
                 }
+                replayable = false;
                 client_write.write_all(&frame).await.context("forward to client")?;
                 if release {
                     trace!(event = "pool_release_mid_session", pool_mode = ?pool_mode);
