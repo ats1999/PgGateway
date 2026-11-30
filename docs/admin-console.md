@@ -177,6 +177,27 @@ psql -h 127.0.0.1 -p 6432 -U postgres -d pg_gateway -c "SHOW REPLICAS;"
 
 Equivalent SQL: `SELECT * FROM replicas ORDER BY database, replica`.
 
+---
+
+### `SHOW TRAFFIC`
+
+Every rate limiter and traffic class ([configuration.md](configuration.md#rate-limiting-and-traffic-control)): traffic classes in config order, then per-user limiters (created when a limited user first connects).
+
+| Column | Description |
+|--------|-------------|
+| `scope` | `class` or `user`. |
+| `name` | Class name, or user name. |
+| `database` | For `user` rows: the logical database. |
+| `mode` | `enforce` or `shadow`. |
+| `query_rate_limit`, `query_rate_burst`, `max_active_queries` | Configured limits (empty = none). |
+| `active` | Clients of the class busy right now. |
+| `admitted` | Units of work let through. |
+| `waited` | Admitted units that had to wait first. |
+| `rejected` | Units refused with `ERROR 53400`. |
+| `shadowed` | Shadow mode: units that would have been limited. |
+
+Equivalent SQL: `SELECT * FROM traffic ORDER BY rowid`.
+
 ## Direct `SELECT` examples
 
 ```sql

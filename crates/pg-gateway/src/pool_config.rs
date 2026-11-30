@@ -19,9 +19,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config::PoolMode;
+use crate::traffic::{resolve_rate, validate_rate, QueryRate};
 
 /// Settings that only make sense for a whole logical database.
 pub const DATABASE_SCOPED_SETTINGS: &[&str] = &["max_db_connections", "max_db_client_connections"];
+
+/// Settings that limit a client (user × database) across every instance, so they can't be set
+/// on one instance.
+pub const CLIENT_SCOPED_SETTINGS: &[&str] = &["query_rate_limit", "query_rate_burst"];
 
 /// PgBouncer's default `server_check_delay`.
 const DEFAULT_SERVER_CHECK_DELAY: Duration = Duration::from_secs(30);
@@ -92,6 +97,14 @@ pub struct PoolSettings {
     pub server_lifetime_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_mode: Option<PoolMode>,
+    /// New work (queries / batches outside a transaction) per second for each user × database;
+    /// fractions allowed. Unset or 0 = unlimited. Over the limit, work waits up to
+    /// `query_wait_timeout_seconds`, then gets `ERROR 53400`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_rate_limit: Option<QueryRate>,
+    /// Units allowed at once after a quiet period (default: the rate, rounded up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_rate_burst: Option<u32>,
 }
 
 /// Render a setting value the same way in logs, errors, and the admin database.
@@ -120,6 +133,12 @@ impl SettingValue for bool {
 impl SettingValue for String {
     fn render(&self) -> String {
         self.clone()
+    }
+}
+
+impl SettingValue for QueryRate {
+    fn render(&self) -> String {
+        self.to_string()
     }
 }
 
@@ -181,6 +200,8 @@ pool_setting_fields!(
     client_login_timeout_seconds,
     server_lifetime_seconds,
     pool_mode,
+    query_rate_limit,
+    query_rate_burst,
 );
 
 /// Where a config layer sits in the merge chain.
@@ -259,6 +280,8 @@ fn builtin_default(name: &str) -> &'static str {
         "server_reset_query_always" => "false",
         "server_check_delay_seconds" => "30",
         "pool_mode" => "session",
+        "query_rate_limit" => "unlimited",
+        "query_rate_burst" => "query_rate_limit, rounded up",
         "connect_query" | "server_check_query" => "",
         _ => "disabled",
     }
@@ -273,6 +296,8 @@ pub struct ResolvedPoolSettings {
     pub max_db_connections: Option<u32>,
     pub max_db_client_connections: Option<u32>,
     pub pool_mode: PoolMode,
+    /// `(queries per second, burst)` for each user × database; `None` = unlimited.
+    pub query_rate: Option<(f64, u32)>,
     pub connect_query: Option<String>,
     pub server_reset_query: String,
     pub server_reset_query_always: bool,
@@ -312,6 +337,7 @@ impl PoolSettings {
             max_db_connections: self.max_db_connections,
             max_db_client_connections: self.max_db_client_connections,
             pool_mode: self.pool_mode.unwrap_or_default(),
+            query_rate: resolve_rate(self.query_rate_limit, self.query_rate_burst),
             connect_query: non_empty(&self.connect_query),
             server_reset_query: reset,
             server_reset_query_always: self.server_reset_query_always.unwrap_or(false),
@@ -359,6 +385,18 @@ pub fn validate_pool_settings(
     if let (Some(max_idle), Some(max)) = (pool.max_idle, pool.pool_size) {
         if max_idle > max {
             anyhow::bail!("`{label}`: max_idle ({max_idle}) cannot exceed pool_size ({max})");
+        }
+    }
+    validate_rate(&format!("`{label}`"), pool.query_rate_limit, pool.query_rate_burst)?;
+    if matches!(layer, ConfigLayer::Primary | ConfigLayer::Replica(_)) {
+        for (name, _) in pool.set_fields() {
+            if CLIENT_SCOPED_SETTINGS.contains(&name) {
+                anyhow::bail!(
+                    "`{label}`: `{name}` limits a user across every instance, so it can't be set \
+                     on one instance; set it in `pool_defaults`, the database's `pool_config`, or a \
+                     userlist entry"
+                );
+            }
         }
     }
     if matches!(
@@ -467,6 +505,27 @@ mod tests {
         for layer in [ConfigLayer::Primary, ConfigLayer::Replica(0), ConfigLayer::User] {
             let err = validate_pool_settings("x", layer, &pool).unwrap_err();
             assert!(err.to_string().contains("database-wide"), "{err}");
+        }
+    }
+
+    #[test]
+    fn query_rate_settings_resolve_and_validate() {
+        assert_eq!(settings("").resolve().query_rate, None);
+        assert_eq!(settings("query_rate_limit = 0").resolve().query_rate, None);
+        assert_eq!(settings("query_rate_limit = 20").resolve().query_rate, Some((20.0, 20)));
+        assert_eq!(
+            settings("query_rate_limit = 0.5\nquery_rate_burst = 3").resolve().query_rate,
+            Some((0.5, 3))
+        );
+        let bad = settings("query_rate_limit = -2");
+        assert!(validate_pool_settings("db", ConfigLayer::Database, &bad).is_err());
+        let ok = settings("query_rate_limit = 5\nquery_rate_burst = 10");
+        for layer in [ConfigLayer::Global, ConfigLayer::Database, ConfigLayer::User] {
+            assert!(validate_pool_settings("x", layer, &ok).is_ok(), "{layer}");
+        }
+        for layer in [ConfigLayer::Primary, ConfigLayer::Replica(0)] {
+            let err = validate_pool_settings("x", layer, &ok).unwrap_err();
+            assert!(err.to_string().contains("can't be set on one instance"), "{err}");
         }
     }
 

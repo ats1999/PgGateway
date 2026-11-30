@@ -90,6 +90,8 @@ PgBouncer names, with `_seconds` on durations. Unset fields inherit from the pre
 | `server_idle_timeout_seconds` | disabled | Close connections idle longer than this. Reaped every second by the background task and also checked at checkout. |
 | `server_lifetime_seconds` | — | Legacy alias, used only when `server_idle_timeout_seconds` is unset at every layer. |
 | `server_connect_timeout_seconds` | disabled | Max time for TCP connect **and** login to an upstream. |
+| `query_rate_limit` | unlimited | New work per second for each user × database ([Rate limiting](#rate-limiting-and-traffic-control)); fractions allowed (`0.5` = one every 2s), `0` = unlimited. Not allowed on an instance. |
+| `query_rate_burst` | the rate, rounded up | How many units may start at once after a quiet period. Not allowed on an instance. |
 | `server_login_retry_seconds` (alias `server_login_retry`) | disabled | After a failed upstream connect or gateway-side login, wait this long before that pool tries again. Waiting clients stay queued (bounded by `query_wait_timeout_seconds`). A wrong password from a client in pass-through auth does **not** trigger it. PgBouncer's default is 15. |
 
 `reserve_pool_size` is **not supported** and is rejected; use `pool_size`.
@@ -179,6 +181,59 @@ PG_GATEWAY_CONFIG=pg-gateway.example.hcl cargo run -p pg-gateway
 | `statement` | Released after every completed query. **Transaction blocks are not allowed** (PgBouncer semantics): if a statement leaves the client inside a transaction (`BEGIN`), the client gets `FATAL 08P01 transaction blocks not allowed in statement pooling mode` and is disconnected, and that server connection is closed. A transaction that starts and ends within one query (`BEGIN; …; COMMIT`) is fine. |
 
 A connection released while still inside a transaction (the client disconnected or timed out mid-transaction) is closed, never pooled.
+
+## Rate limiting and traffic control
+
+Limits apply when a client **starts new work**: a simple query, or an extended-protocol batch (up to `Sync`), outside a transaction block. Statements inside an open transaction are never delayed or rejected, so a transaction that started can always finish. A `BEGIN` is new work. A statement prepared separately and then executed (e.g. `tokio-postgres` `prepare` + `query`) is two batches, so two units; most drivers send one batch per query.
+
+Over a limit, the work **waits** up to `query_wait_timeout_seconds` (unset = indefinitely). A wait that can't fit is refused right away. A refused unit gets a non-fatal `ERROR 53400` (the connection stays usable) and never reaches Postgres. Limits work in every pool mode and are **per gateway process**: three gateways allow three times the rate.
+
+### Per user × database
+
+`query_rate_limit` / `query_rate_burst` in `pool_defaults`, a database's `pool_config` or a userlist entry (layered as usual; `0` lifts an inherited limit):
+
+```hcl
+databases = {
+  app = {
+    pool_config = { query_rate_limit = 200, query_rate_burst = 400 }
+    userlist = [
+      { name = "batch", password = "...", pool_config = { query_rate_limit = 5 } },
+    ]
+  }
+}
+```
+
+Error: `rate limit exceeded for user "batch" on database "app" (5 queries/s)`.
+
+### Traffic classes
+
+A top-level, ordered list. Each unit of work belongs to at most one class: the class named by a `/* pg_gateway:class=<name> */` comment, or else the **first** class whose filters all match. An empty filter matches everything, so a class with no filters takes every statement. Both a user limit and a class limit can apply to the same unit.
+
+```hcl
+traffic_classes = [
+  # Reporting users: at most 5 busy at once, 20 new queries/s.
+  { name = "reporting", users = ["reporting"], max_active_queries = 5, query_rate_limit = 20 },
+  # Metabase (application_name from startup or a tracked SET): watch only.
+  { name = "dashboards", application_names = ["metabase"], query_rate_limit = 50, mode = "shadow" },
+  # Writes to the `app` database.
+  { name = "app-writes", databases = ["app"], statements = "write", query_rate_limit = 500 },
+]
+```
+
+| Field | Meaning |
+|-------|---------|
+| `name` | Required, unique; letters, digits, `_`, `-`. Used by the comment tag and in errors. |
+| `databases`, `users`, `application_names` | Lists of logical databases, users, client `application_name` values (from the startup packet, or the last tracked `SET application_name`). Empty = any. |
+| `statements` | `any` (default), `read` (statements read routing would send to a replica), `write` (everything else). |
+| `query_rate_limit`, `query_rate_burst` | Rate for the whole class, as above. |
+| `max_active_queries` | Clients of the class busy at once. A client is busy from the start of its work until the server is idle again, so a transaction holds its slot until it ends. |
+| `mode` | `enforce` (default) or `shadow`: never waits or rejects, only counts what would have been limited (`shadowed` in `SHOW TRAFFIC`). |
+
+At least one of `query_rate_limit` / `max_active_queries` is required. Errors: `rate limit exceeded for traffic class "reporting" (20 queries/s)`, `too many active queries for traffic class "reporting" (max 5)`.
+
+`SHOW TRAFFIC` on the admin console lists every limiter with its limits and its `active`, `admitted`, `waited`, `rejected` and `shadowed` counts ([admin-console.md](admin-console.md#show-traffic)).
+
+Limits are on how many queries **start**, not on how much CPU or I/O each one uses.
 
 ## SET tracking
 

@@ -22,6 +22,7 @@ crates/pg-gateway/src/
   read_routing.rs           read/write split: SQL classifier, prepared-statement pinning, replica order
   health.rs                 replica health checks (1s probe), dead idle-connection detection, in-flight read failover rules
   session_settings.rs       SET tracking: classify SET/RESET, per-client tracker, transition SQL
+  traffic.rs                rate limits (per user × db) and traffic classes: token bucket, active slots, class matching
   admin/                    virtual admin DB (`pg_gateway`): SQLite-backed store, SHOW → SELECT mapping, wire output
 docs/                       configuration.md, admin-console.md, pgbouncer-admin-comparison.md
 pg-gateway.example.hcl      annotated example config
@@ -94,6 +95,9 @@ HCL file from `PG_GATEWAY_CONFIG`. Reference: `docs/configuration.md`.
   PgBouncer, disconnects a client whose statement leaves a transaction open
   (`rejects_transaction_block`). A connection released while still inside a transaction is
   closed, not pooled.
+- Rate limits / traffic classes (`traffic.rs`): checked when new work starts outside a transaction
+  (`admit_unit` / `reject_unit` in `gateway.rs`; before checkout in transaction mode). Over the
+  limit: wait up to `query_wait_timeout`, then non-fatal `ERROR 53400`. Per gateway process.
 - SET tracking (transaction/statement mode, `session_settings.rs`): client SETs are applied on
   every connection it gets; checkout prefers a connection with matching settings; untrackable
   state changes mark the connection unknown → `DISCARD ALL` on release.

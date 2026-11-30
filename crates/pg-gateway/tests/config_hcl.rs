@@ -315,3 +315,73 @@ fn session_mode_without_replicas_is_fine() {
         .replace("\"transaction\"", "\"session\"");
     assert!(GatewayConfig::from_hcl_str(&hcl).is_ok());
 }
+
+#[test]
+fn traffic_classes_parse_in_order() {
+    let config = GatewayConfig::from_hcl_str(
+        r#"
+traffic_classes = [
+  { name = "reporting", users = ["reporting"], query_rate_limit = 2.5, query_rate_burst = 5 },
+  { name = "dashboards", application_names = ["metabase"], max_active_queries = 3, mode = "shadow" },
+  { name = "writes", databases = ["app"], statements = "write", max_active_queries = 10 },
+]
+databases = { app = { primary = { host = "p" } } }
+"#,
+    )
+    .unwrap();
+    let names: Vec<&str> = config.traffic_classes.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["reporting", "dashboards", "writes"]);
+}
+
+#[test]
+fn invalid_traffic_classes_are_rejected() {
+    let load = |classes: &str| {
+        GatewayConfig::from_hcl_str(&format!(
+            "traffic_classes = [{classes}]\ndatabases = {{ app = {{ primary = {{ host = \"p\" }} }} }}"
+        ))
+    };
+    let expect = |classes: &str, needle: &str| {
+        let err = format!("{:#}", load(classes).unwrap_err());
+        assert!(err.contains(needle), "{classes}: {err}");
+    };
+    expect(r#"{ name = "a", max_active_queries = 1 }, { name = "a", max_active_queries = 2 }"#, "defined twice");
+    expect(r#"{ name = "a" }"#, "set query_rate_limit and/or max_active_queries");
+    expect(r#"{ name = "a", query_rate_limit = -1 }"#, "query_rate_limit must be");
+    expect(r#"{ name = "a", query_rate_limit = 1, query_rate_burst = 0 }"#, "query_rate_burst");
+    expect(r#"{ name = "has space", max_active_queries = 1 }"#, "name must be");
+    assert!(load(r#"{ name = "a", max_active_queries = 1, typo = 1 }"#).is_err());
+    assert!(load(r#"{ name = "a", max_active_queries = 1, statements = "ddl" }"#).is_err());
+}
+
+#[test]
+fn query_rate_limit_layers_and_is_rejected_on_an_instance() {
+    let config = GatewayConfig::from_hcl_str(
+        r#"
+pool_defaults = { query_rate_limit = 100 }
+databases = {
+  app = {
+    primary = { host = "p" }
+    pool_config = { query_rate_limit = 10, query_rate_burst = 20 }
+    userlist = [
+      { name = "batch", password = "b", pool_config = { query_rate_limit = 0.5 } },
+      { name = "web", password = "w" },
+    ]
+  }
+}
+"#,
+    )
+    .unwrap();
+    let rate = |user: &str| {
+        config
+            .resolved_pool_for(user, "app", pg_gateway::UpstreamTarget::Primary)
+            .unwrap()
+            .query_rate
+    };
+    assert_eq!(rate("web"), Some((10.0, 20)));
+    assert_eq!(rate("batch"), Some((0.5, 20)), "user rate, database burst");
+    let err = GatewayConfig::from_hcl_str(
+        r#"databases = { app = { primary = { host = "p", pool_config = { query_rate_limit = 1 } } } }"#,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("can't be set on one instance"), "{err:#}");
+}

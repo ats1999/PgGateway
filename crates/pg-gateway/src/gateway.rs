@@ -21,6 +21,8 @@ use crate::pool::{
 use crate::pool_config::ResolvedPoolSettings;
 use crate::read_routing::{ReadRouter, Route};
 use crate::session_settings::{transition_sql, Settings, SettingsTracker};
+use crate::startup_parse::parse_startup_params;
+use crate::traffic::{rejection_reply, starts_unit, ClientTraffic, Traffic, Unit};
 use crate::statement_detector::{detect_transaction_status, TransactionStatus};
 
 /// How often idle connections are reaped and `min_pool_size` is topped up.
@@ -32,6 +34,7 @@ pub struct Gateway {
     pools: Arc<PoolManager>,
     admin: Arc<AdminStore>,
     clients: Arc<ClientRegistry>,
+    traffic: Arc<Traffic>,
     maintenance: StdMutex<Option<JoinHandle<()>>>,
     /// One replica health-check task per replica (see `health.rs`).
     health_checks: StdMutex<Vec<JoinHandle<()>>>,
@@ -44,11 +47,13 @@ impl Gateway {
         let pools = PoolManager::new(Arc::clone(&config));
         let admin = Arc::new(AdminStore::new()?);
         let clients = ClientRegistry::new();
+        let traffic = Arc::new(Traffic::new(&config.traffic_classes));
         Ok(Arc::new(Self {
             config,
             pools,
             admin,
             clients,
+            traffic,
             maintenance: StdMutex::new(None),
             health_checks: StdMutex::new(Vec::new()),
         }))
@@ -68,6 +73,10 @@ impl Gateway {
 
     pub fn clients(&self) -> &ClientRegistry {
         &self.clients
+    }
+
+    pub fn traffic(&self) -> &Traffic {
+        &self.traffic
     }
 
     /// Start background pool upkeep (`server_idle_timeout`, `min_pool_size`). Idempotent;
@@ -393,6 +402,13 @@ pub async fn serve_connection(
     let mut router = ReadRouter::default();
     // Transaction/statement mode: the client's SETs follow it across server connections.
     let mut tracker = SettingsTracker::new(session.limits.pool_mode != PoolMode::Session);
+    // Rate limits and traffic classes (`traffic.rs`).
+    let mut traffic = gateway.traffic.client(
+        &session.identity.user,
+        &session.identity.database,
+        session.limits.query_rate,
+        parse_startup_params(&session.identity.raw).get("application_name").cloned(),
+    );
 
     let first = until(
         login_deadline,
@@ -424,6 +440,7 @@ pub async fn serve_connection(
                 None,
                 &mut router,
                 &mut tracker,
+                &mut traffic,
                 UpstreamTarget::Primary,
                 false,
             )
@@ -432,7 +449,7 @@ pub async fn serve_connection(
         PoolMode::Transaction | PoolMode::Statement => RelayOutcome::ReleaseToPool(upstream),
     };
 
-    loop {
+    'session: loop {
         match outcome {
             RelayOutcome::ClientDone(stream) | RelayOutcome::TimedOut(stream) => {
                 checkout.release(stream).await;
@@ -448,25 +465,37 @@ pub async fn serve_connection(
             }
         }
 
-        // Transaction/statement mode: hold no upstream until the client sends something.
-        session.guard.set_state(ClientState::Idle);
-        let idle_deadline = session
-            .limits
-            .client_idle_timeout
-            .map(|d| Instant::now() + d);
-        let pending = match until(idle_deadline, client_frames.next(&mut client_read)).await {
-            None => {
-                let (code, message) = SessionTimeout::ClientIdle.report(&session.limits);
-                send_fatal(&mut client_write, code, &message).await;
-                debug!(user = %session.identity.user, "{message}");
-                break;
+        // Transaction/statement mode: hold no upstream until the client sends something, and
+        // until rate limits / traffic classes admit it (a rejected unit never takes one).
+        let pending = loop {
+            session.guard.set_state(ClientState::Idle);
+            let idle_deadline = session
+                .limits
+                .client_idle_timeout
+                .map(|d| Instant::now() + d);
+            let pending = match until(idle_deadline, client_frames.next(&mut client_read)).await {
+                None => {
+                    let (code, message) = SessionTimeout::ClientIdle.report(&session.limits);
+                    send_fatal(&mut client_write, code, &message).await;
+                    debug!(user = %session.identity.user, "{message}");
+                    break 'session;
+                }
+                Some(Ok(Some(frame))) if frame[0] != b'X' => frame,
+                Some(Ok(_)) => break 'session,
+                Some(Err(error)) => {
+                    debug!(user = %session.identity.user, "client read failed: {error:?}");
+                    break 'session;
+                }
+            };
+            if traffic.enabled {
+                if let Err(message) = admit_unit(&session, &mut traffic, &tracker, &pending).await {
+                    if !reject_unit(&pending, &mut client_read, &mut client_frames, &mut client_write, &message).await? {
+                        break 'session;
+                    }
+                    continue;
+                }
             }
-            Some(Ok(Some(frame))) if frame[0] != b'X' => frame,
-            Some(Ok(_)) => break,
-            Some(Err(error)) => {
-                debug!(user = %session.identity.user, "client read failed: {error:?}");
-                break;
-            }
+            break pending;
         };
 
         // Read/write split: only here, where the client holds no server connection and is
@@ -509,6 +538,7 @@ pub async fn serve_connection(
                 Some(pending.clone()),
                 &mut router,
                 &mut tracker,
+                &mut traffic,
                 target,
                 retryable,
             )
@@ -733,6 +763,7 @@ async fn relay(
     pending: Option<Bytes>,
     router: &mut ReadRouter,
     tracker: &mut SettingsTracker,
+    traffic: &mut ClientTraffic,
     target: UpstreamTarget,
     retryable: bool,
 ) -> anyhow::Result<RelayOutcome> {
@@ -789,6 +820,21 @@ async fn relay(
             frame = client_frames.next(client_read) => {
                 match frame {
                     Ok(Some(frame)) if frame[0] != b'X' => {
+                        // New work outside a transaction (session mode, or pipelined in a
+                        // leg): admit it first; the pending message of a leg already was.
+                        if traffic.enabled
+                            && checkout.state != ConnectionState::InTransaction
+                            && starts_unit(&frame, unsynced)
+                        {
+                            session.guard.set_state(ClientState::Waiting);
+                            if let Err(message) = admit_unit(session, traffic, tracker, &frame).await {
+                                if !reject_unit(&frame, client_read, client_frames, client_write, &message).await? {
+                                    let upstream = reunite(server_read, server_write)?;
+                                    return Ok(RelayOutcome::ClientDone(upstream));
+                                }
+                                continue;
+                            }
+                        }
                         replayable = false;
                         server_write.write_all(&frame).await.context("forward to upstream")?;
                         note_client_message(frame[0], &mut outstanding, &mut unsynced);
@@ -863,6 +909,10 @@ async fn relay(
                             let upstream = reunite(server_read, server_write)?;
                             return Ok(RelayOutcome::TimedOut(upstream));
                         }
+                        if status == TransactionStatus::Idle && outstanding == 0 && !unsynced {
+                            // All the client's work is done: its traffic-class slot is free.
+                            traffic.idle();
+                        }
                         release = client_sent
                             && outstanding == 0
                             && !unsynced
@@ -888,6 +938,69 @@ async fn relay(
             }
         }
     }
+}
+
+/// Run one unit of new work past the rate limits and traffic classes, waiting up to
+/// `query_wait_timeout`. `Err` is the message for the client's `ERROR 53400`.
+async fn admit_unit(
+    session: &Session<'_>,
+    traffic: &mut ClientTraffic,
+    tracker: &SettingsTracker,
+    frame: &[u8],
+) -> Result<(), String> {
+    // A tracked `SET application_name` wins over the startup value.
+    let application_name = tracker
+        .client
+        .get("application_name")
+        .map(|value| unquote(value))
+        .or_else(|| traffic.startup_application_name.clone());
+    let unit = Unit {
+        user: &session.identity.user,
+        database: &session.identity.database,
+        application_name: application_name.as_deref(),
+        frame,
+    };
+    session.guard.set_state(ClientState::Waiting);
+    let deadline = session.limits.query_wait_timeout.map(|limit| Instant::now() + limit);
+    let result = session.gateway.traffic.admit(traffic, &unit, deadline).await;
+    if let Err(message) = &result {
+        debug!(user = %session.identity.user, "{message}");
+    }
+    result
+}
+
+/// `'web'` → `web` (a `SET` value as the client wrote it).
+fn unquote(value: &str) -> String {
+    match value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
+        None => value.to_string(),
+    }
+}
+
+/// Refuse one unit of work without sending it to Postgres: a simple query is answered right
+/// away; an extended-protocol batch is read up to its `Sync` first. The client gets a
+/// non-fatal `ERROR 53400` and `ReadyForQuery`. `Ok(false)`: the client went away.
+async fn reject_unit(
+    first: &[u8],
+    client_read: &mut OwnedReadHalf,
+    client_frames: &mut FrameReader,
+    client_write: &mut OwnedWriteHalf,
+    message: &str,
+) -> anyhow::Result<bool> {
+    if !matches!(first.first(), Some(b'Q') | Some(b'F') | Some(b'S')) {
+        loop {
+            match client_frames.next(client_read).await {
+                Ok(Some(frame)) if frame[0] == b'S' => break,
+                Ok(Some(frame)) if frame[0] != b'X' => continue,
+                _ => return Ok(false),
+            }
+        }
+    }
+    client_write
+        .write_all(&rejection_reply(message))
+        .await
+        .context("send rejection to client")?;
+    Ok(true)
 }
 
 fn note_client_message(tag: u8, outstanding: &mut u32, unsynced: &mut bool) {
@@ -1024,6 +1137,14 @@ mod tests {
                 assert!(!rejects_transaction_block(mode, status), "{mode:?} {status:?}");
             }
         }
+    }
+
+    #[test]
+    fn unquote_set_values() {
+        assert_eq!(unquote("'web'"), "web");
+        assert_eq!(unquote("'it''s'"), "it's");
+        assert_eq!(unquote("web"), "web");
+        assert_eq!(unquote("'"), "'");
     }
 
     #[test]

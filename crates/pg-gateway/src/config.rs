@@ -62,6 +62,9 @@ pub struct GatewayConfig {
     pub pool_defaults: PoolSettings,
     #[serde(default = "default_databases")]
     pub databases: BTreeMap<String, DatabaseCluster>,
+    /// Traffic classes (see `traffic.rs`), first match wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic_classes: Vec<crate::traffic::TrafficClassConfig>,
 }
 
 /// Logical database cluster (primary + replicas).
@@ -109,6 +112,7 @@ impl Default for GatewayConfig {
             admin_database: default_admin_database(),
             pool_defaults: PoolSettings::default(),
             databases: default_databases(),
+            traffic_classes: Vec::new(),
         }
     }
 }
@@ -166,6 +170,13 @@ impl GatewayConfig {
             bail!("config must define at least one database under `databases`");
         }
         validate_pool_settings("pool_defaults", ConfigLayer::Global, &self.pool_defaults)?;
+        let mut class_names = std::collections::HashSet::new();
+        for class in &self.traffic_classes {
+            class.validate()?;
+            if !class_names.insert(class.name.as_str()) {
+                bail!("traffic class `{}` is defined twice", class.name);
+            }
+        }
         for (name, cluster) in &self.databases {
             validate_pool_settings(name, ConfigLayer::Database, &cluster.pool_config)?;
             validate_pool_settings(

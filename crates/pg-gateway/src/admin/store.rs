@@ -63,6 +63,20 @@ CREATE TABLE IF NOT EXISTS pools (
     settings_applied INTEGER NOT NULL,
     PRIMARY KEY (database, user, target)
 );
+CREATE TABLE IF NOT EXISTS traffic (
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    database TEXT,
+    mode TEXT NOT NULL,
+    query_rate_limit REAL,
+    query_rate_burst INTEGER,
+    max_active_queries INTEGER,
+    active INTEGER NOT NULL,
+    admitted INTEGER NOT NULL,
+    waited INTEGER NOT NULL,
+    rejected INTEGER NOT NULL,
+    shadowed INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS replicas (
     database TEXT NOT NULL,
     replica INTEGER NOT NULL,
@@ -116,6 +130,7 @@ impl AdminStore {
         config: &GatewayConfig,
         pools: &PoolManager,
         clients: &[ClientRecord],
+        traffic: &crate::traffic::Traffic,
     ) -> anyhow::Result<()> {
         let snapshots = pools.admin_pool_snapshots().await;
         let db_totals = pools.admin_database_totals().await;
@@ -123,7 +138,7 @@ impl AdminStore {
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        for table in ["databases", "pools", "clients", "pool_config", "replicas"] {
+        for table in ["databases", "pools", "clients", "pool_config", "replicas", "traffic"] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
 
@@ -231,6 +246,29 @@ impl AdminStore {
                     count(snap.closed_replica_down),
                     count(snap.settings_matched),
                     count(snap.settings_applied),
+                ],
+            )?;
+        }
+
+        for row in traffic.rows() {
+            tx.execute(
+                "INSERT INTO traffic (scope, name, database, mode, query_rate_limit,
+                                      query_rate_burst, max_active_queries, active, admitted,
+                                      waited, rejected, shadowed)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                rusqlite::params![
+                    row.scope,
+                    row.name,
+                    row.database,
+                    row.mode.as_str(),
+                    row.query_rate_limit,
+                    row.query_rate_burst.map(i64::from),
+                    row.max_active_queries.map(i64::from),
+                    i64::from(row.active),
+                    count(row.admitted),
+                    count(row.waited),
+                    count(row.rejected),
+                    count(row.shadowed),
                 ],
             )?;
         }
@@ -345,6 +383,7 @@ pub fn normalize_admin_sql(sql: &str) -> String {
         "SHOW CLIENTS" => "SELECT * FROM clients ORDER BY client_id".to_string(),
         "SHOW DATABASES" => "SELECT * FROM databases ORDER BY name".to_string(),
         "SHOW REPLICAS" => "SELECT * FROM replicas ORDER BY database, replica".to_string(),
+        "SHOW TRAFFIC" => "SELECT * FROM traffic ORDER BY rowid".to_string(),
         "SHOW POOL_CONFIG" | "SHOW CONFIG" => {
             "SELECT * FROM pool_config ORDER BY database, target, user, setting".to_string()
         }

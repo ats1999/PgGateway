@@ -1,5 +1,3 @@
-use std::println;
-
 use anyhow::Result;
 use testcontainers_modules::testcontainers::{
     core::{IntoContainerPort, WaitFor}, runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt,
@@ -50,6 +48,7 @@ impl TestGateway {
 
         let host = container.get_host().await?.to_string();
         let port = container.get_host_port_ipv4(GATEWAY_PORT.tcp()).await?;
+        wait_until_answering(&host, port).await?;
 
         Ok(Self {
             _container: container,
@@ -94,5 +93,34 @@ impl TestGateway {
         tokio::fs::write(directory.join("gateway.stderr.log"), stderr).await?;
 
         Ok(())
+    }
+}
+
+/// The "listening" log line isn't enough on Docker Desktop: the host port forward can still drop
+/// connections for a moment. Poll until the gateway itself answers: it replies `N` to an
+/// SSLRequest before anything else, without needing a valid login.
+async fn wait_until_answering(host: &str, port: u16) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ssl_request = [0u8, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let answered = async {
+            let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
+            stream.write_all(&ssl_request).await.ok()?;
+            let mut reply = [0u8; 1];
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.read_exact(&mut reply))
+                .await
+                .ok()?
+                .ok()?;
+            (reply[0] == b'N').then_some(())
+        }
+        .await;
+        if answered.is_some() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("gateway at {host}:{port} never answered");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }

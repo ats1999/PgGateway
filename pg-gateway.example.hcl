@@ -6,6 +6,12 @@ listen = "127.0.0.1:6432"
 # Merge order (later wins): built-in default → pool_defaults → database pool_config
 #   → primary / replicas[i] pool_config → userlist pool_config.
 # See which layer won for every setting: psql -d pg_gateway -c "SHOW POOL_CONFIG"
+# Traffic classes (first match wins; or tag a statement: /* pg_gateway:class=reporting */).
+# traffic_classes = [
+#   { name = "reporting", users = ["reporting"], max_active_queries = 5, query_rate_limit = 20 },
+#   { name = "dashboards", application_names = ["metabase"], query_rate_limit = 50, mode = "shadow" },
+# ]
+
 pool_defaults = {
   pool_size              = 100
   server_reset_query     = "DISCARD ALL"
@@ -56,6 +62,10 @@ databases = {
       # server_check_delay_seconds     = 30
       # server_connect_timeout_seconds = 5
       # server_login_retry_seconds     = 15
+
+      # Rate limit for each user × database (new work per second; 0.5 = one every 2s).
+      # query_rate_limit = 200
+      # query_rate_burst = 400
     }
 
     userlist = [

@@ -48,7 +48,7 @@ async fn handle_admin_message(
             let store = gateway.admin_store();
             let clients = gateway.clients().snapshot().await;
             store
-                .refresh(gateway.config(), gateway.pools(), &clients)
+                .refresh(gateway.config(), gateway.pools(), &clients, gateway.traffic())
                 .await?;
             match store.query(sql) {
                 Ok((columns, rows)) => {

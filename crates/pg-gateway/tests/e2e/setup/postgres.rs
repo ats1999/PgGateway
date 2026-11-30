@@ -100,7 +100,7 @@ impl TestPostgres {
             }
         };
 
-        Ok(Self {
+        let instance = Self {
             _container: container,
             host: "127.0.0.1".to_string(),
             port,
@@ -110,7 +110,35 @@ impl TestPostgres {
             network,
             container_name,
             upstream_host: hostname.to_string(),
-        })
+        };
+        instance.wait_until_accepting_logins().await?;
+        Ok(instance)
+    }
+
+    /// "Ready" in the log isn't enough on Docker Desktop: the host port forward can still drop
+    /// connections for a moment. Poll until a real login works.
+    async fn wait_until_accepting_logins(&self) -> anyhow::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match tokio_postgres::connect(&self.connection_string(), tokio_postgres::NoTls).await {
+                Ok((client, connection)) => {
+                    let task = tokio::spawn(connection);
+                    // Distinct text: tests read the statement log (`SELECT 1` is the gateway's
+                    // health check).
+                    let ok = client.simple_query("SELECT 'harness-ready'").await.is_ok();
+                    drop(client);
+                    let _ = task.await;
+                    if ok {
+                        return Ok(());
+                    }
+                }
+                Err(error) if std::time::Instant::now() >= deadline => {
+                    return Err(anyhow::anyhow!("postgres never accepted a login: {error}"));
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     pub fn connection_string(&self) -> String {

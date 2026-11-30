@@ -11,3 +11,4 @@ mod replica_failover;
 mod server_queries;
 mod session_timeouts;
 mod set_tracking;
+mod traffic;

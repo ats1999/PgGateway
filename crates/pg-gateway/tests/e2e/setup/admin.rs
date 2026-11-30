@@ -136,3 +136,49 @@ pub async fn replicas(gateway: &TestGateway) -> Result<Vec<ReplicaRow>> {
         })
         .collect()
 }
+
+/// One row of `SHOW TRAFFIC`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrafficRow {
+    pub scope: String,
+    pub name: String,
+    pub active: i64,
+    pub admitted: i64,
+    pub waited: i64,
+    pub rejected: i64,
+    pub shadowed: i64,
+}
+
+/// `SHOW TRAFFIC` rows, in the gateway's order (classes as configured, then users).
+pub async fn traffic(gateway: &TestGateway) -> Result<Vec<TrafficRow>> {
+    let rows = rows(
+        gateway,
+        "SELECT scope, name, active, admitted, waited, rejected, shadowed FROM traffic ORDER BY rowid",
+    )
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let n = |i: usize| -> Result<i64> {
+                row[i].as_deref().unwrap_or("0").parse().context("numeric traffic column")
+            };
+            Ok(TrafficRow {
+                scope: row[0].clone().unwrap_or_default(),
+                name: row[1].clone().unwrap_or_default(),
+                active: n(2)?,
+                admitted: n(3)?,
+                waited: n(4)?,
+                rejected: n(5)?,
+                shadowed: n(6)?,
+            })
+        })
+        .collect()
+}
+
+/// The `SHOW TRAFFIC` row for `scope` (`user` / `class`) and `name`.
+pub async fn traffic_row(gateway: &TestGateway, scope: &str, name: &str) -> Result<TrafficRow> {
+    traffic(gateway)
+        .await?
+        .into_iter()
+        .find(|r| r.scope == scope && r.name == name)
+        .with_context(|| format!("SHOW TRAFFIC has no {scope} `{name}`"))
+}

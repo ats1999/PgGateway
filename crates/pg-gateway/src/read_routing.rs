@@ -218,6 +218,8 @@ pub(crate) enum Token {
 pub(crate) struct Tokens {
     pub(crate) tokens: Vec<Token>,
     pub(crate) hinted_primary: bool,
+    /// Text of every comment, in order (for hints such as `pg_gateway:class=…`).
+    pub(crate) comments: Vec<String>,
 }
 
 /// Just enough of PostgreSQL's lexer to find words outside literals and comments. `None` for
@@ -227,6 +229,7 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut hinted_primary = false;
+    let mut comments = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
@@ -235,6 +238,7 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 let end = sql[i..].find('\n').map_or(bytes.len(), |n| i + n);
                 hinted_primary |= sql[i..end].contains(PRIMARY_HINT);
+                comments.push(sql[i..end].to_string());
                 i = end;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
@@ -259,6 +263,7 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
                     }
                 }
                 hinted_primary |= sql[start..i].contains(PRIMARY_HINT);
+                comments.push(sql[start..i].to_string());
             }
             b'\'' => {
                 // standard_conforming_strings: `''` is the only escape (E'…' is handled with
@@ -322,7 +327,7 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
             }
         }
     }
-    Some(Tokens { tokens, hinted_primary })
+    Some(Tokens { tokens, hinted_primary, comments })
 }
 
 /// Index just past the literal/identifier quoted with `quote` that starts at `start`.
