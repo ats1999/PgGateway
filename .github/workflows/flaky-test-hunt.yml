@@ -1,0 +1,103 @@
+name: flaky-test-hunt
+
+# Runs the e2e suite many times in a row, in parallel and one test at a time, to catch tests
+# that only fail sometimes (timing races, load, ordering). A test that fails even once here is
+# not deterministic and needs fixing (see .claude/skills/writing-tests/SKILL.md).
+
+on:
+  schedule:
+    - cron: "0 3 * * *" # nightly, 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Runs per mode
+        default: "10"
+        required: true
+      filter:
+        description: Only tests whose name contains this (empty = all)
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flaky-test-hunt-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  hunt:
+    name: e2e x${{ inputs.iterations || '10' }} (${{ matrix.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [parallel, serial]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Build PG Gateway Docker image
+        run: docker build -t pg-gateway:latest -f docker/Dockerfile .
+
+      - name: Build e2e tests
+        run: cargo test -p pg-gateway --test e2e --no-run
+
+      - name: Run e2e repeatedly
+        env:
+          ITERATIONS: ${{ inputs.iterations || '10' }}
+          FILTER: ${{ inputs.filter || '' }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -u
+          args=()
+          if [ "$MODE" = serial ]; then args+=(--test-threads=1); fi
+          filter=()
+          if [ -n "$FILTER" ]; then filter+=("$FILTER"); fi
+
+          mkdir -p hunt
+          failed_runs=0
+          for i in $(seq 1 "$ITERATIONS"); do
+            rm -rf crates/pg-gateway/test-logs
+            if cargo test -p pg-gateway --test e2e -- "${filter[@]}" "${args[@]}" > "hunt/run-$i.log" 2>&1; then
+              echo "run $i: ok"
+            else
+              failed_runs=$((failed_runs + 1))
+              echo "run $i: FAILED"
+              grep -E '^test [^ ]+ \.\.\. FAILED$' "hunt/run-$i.log" | sed -E 's/^test ([^ ]+) \.\.\. FAILED$/\1/' >> hunt/failed-tests.txt || true
+              if [ -d crates/pg-gateway/test-logs ]; then cp -r crates/pg-gateway/test-logs "hunt/test-logs-run-$i"; fi
+            fi
+          done
+
+          {
+            echo "## e2e x$ITERATIONS ($MODE)"
+            echo
+            echo "Failed runs: **$failed_runs / $ITERATIONS**"
+            if [ -s hunt/failed-tests.txt ]; then
+              echo
+              echo "| Test | Failures |"
+              echo "|------|----------|"
+              sort hunt/failed-tests.txt | uniq -c | sort -rn | awk '{print "| `" $2 "` | " $1 " |"}'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$failed_runs" -gt 0 ]; then
+            echo "::error::$failed_runs of $ITERATIONS runs failed; see the job summary and the hunt artifact"
+            exit 1
+          fi
+
+      - name: Upload logs of failed runs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flaky-hunt-${{ matrix.mode }}
+          path: hunt/
+          retention-days: 14
