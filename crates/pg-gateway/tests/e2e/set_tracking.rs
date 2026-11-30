@@ -14,7 +14,7 @@ use super::setup::{
     client::{tagged, GatewayClient},
     config::{with_pool_config, SINGLE_PRIMARY},
     pg_log::{pids_that_ran, position, LoggedStatement},
-    replicas::{instances_that_ran, routing_config},
+    replicas::{routing_config, wait_until_ran_on},
     runner,
     wait::{wait_for_logged, wait_for_pool},
 };
@@ -249,8 +249,8 @@ async fn settings_follow_reads_to_a_replica() -> Result<()> {
             .await?;
         ensure!(rows[0][0].as_deref() == Some("replica0"), "{rows:?}");
         ensure!(rows[0][1].as_deref() == Some("reporting"), "{rows:?}");
-        let ran = instances_that_ran(&context, "SET application_name = 'reporting'").await?;
-        ensure!(ran.contains(&"replica0".to_string()), "applied on the replica: {ran:?}");
+        // The gateway applied it on the replica (the client's own SET ran on the primary).
+        wait_until_ran_on(&context, "SET application_name = 'reporting'", &["postgres", "replica0"]).await?;
         client.close().await;
         Ok(())
     })

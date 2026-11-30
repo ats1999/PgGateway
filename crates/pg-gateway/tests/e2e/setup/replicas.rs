@@ -133,3 +133,20 @@ pub async fn terminate_sleeping(connection_string: &str, prefix: &str) -> Result
     direct.close().await;
     Ok(())
 }
+
+/// Wait until every instance in `expected` (`postgres`, `replica<i>`) has logged exactly `sql`
+/// (container logs arrive asynchronously, so a statement can show up on one instance before
+/// another). Returns all instances that ran it.
+pub async fn wait_until_ran_on(context: &TestContext, sql: &str, expected: &[&str]) -> Result<Vec<String>> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let ran = instances_that_ran(context, sql).await?;
+        if expected.iter().all(|instance| ran.iter().any(|r| r == instance)) {
+            return Ok(ran);
+        }
+        if Instant::now() > deadline {
+            bail!("`{sql}` ran on {ran:?}, expected at least {expected:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

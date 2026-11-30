@@ -12,8 +12,8 @@ use super::setup::{
     client::GatewayClient,
     config::{with_pool_config, SINGLE_PRIMARY},
     replicas::{
-        instances_that_ran, pool_at, routing_config, terminate_on, terminate_sleeping, who_answers,
-        PRIMARY, WHO,
+        instances_that_ran, pool_at, routing_config, terminate_on, terminate_sleeping,
+        wait_until_ran_on, who_answers, PRIMARY, WHO,
     },
     runner,
     test_context::TestContext,
@@ -49,10 +49,17 @@ async fn show_replicas_reports_every_replica_healthy_and_checked() -> Result<()>
             let row = wait_for_replica(&context, index, "checked a few times", |r| r.checks >= 3).await?;
             ensure!(row.healthy && row.failures == 0 && row.last_error.is_none(), "{row:?}");
         }
-        // Postgres: the probe's query reaches each replica, from one reused connection.
+        // Postgres: the probe's query reaches each replica, from one reused connection. Container
+        // logs arrive asynchronously, so poll until they have caught up with the counter.
         for replica in &context.replicas {
-            let probes: Vec<i32> = replica.statements().await?.iter().filter(|s| s.sql == "SELECT 1").map(|s| s.pid).collect();
-            ensure!(probes.len() >= 3, "{probes:?}");
+            let probes = wait_until(
+                "probe statements logged",
+                || async {
+                    Ok(replica.statements().await?.iter().filter(|s| s.sql == "SELECT 1").map(|s| s.pid).collect::<Vec<i32>>())
+                },
+                |pids| pids.len() >= 3,
+            )
+            .await?;
             ensure!(probes.iter().all(|pid| *pid == probes[0]), "one probe connection: {probes:?}");
         }
         // The primary is not probed.
@@ -212,8 +219,7 @@ async fn read_whose_replica_connection_dies_mid_query_is_retried_on_another_inst
         let row = replica(&context, 0).await?;
         ensure!(row.read_retries == 1, "{row:?}");
         // Postgres: started on the replica, completed on the primary.
-        let ran = instances_that_ran(&context, SQL).await?;
-        ensure!(ran.contains(&PRIMARY.to_string()) && ran.contains(&"replica0".to_string()), "{ran:?}");
+        wait_until_ran_on(&context, SQL, &[PRIMARY, "replica0"]).await?;
         Ok(())
     })
     .await

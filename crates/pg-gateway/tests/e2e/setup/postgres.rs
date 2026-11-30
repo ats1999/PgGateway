@@ -8,6 +8,12 @@ use super::pg_log::{self, LoggedStatement};
 /// Docker DNS name for Postgres on the shared test network (reachable from the gateway container).
 pub const POSTGRES_UPSTREAM_HOST: &str = "postgres";
 
+/// Postgres image tag for every instance: `PG_E2E_POSTGRES_TAG` (CI runs a version matrix),
+/// default `11-alpine`.
+pub fn postgres_tag() -> String {
+    std::env::var("PG_E2E_POSTGRES_TAG").unwrap_or_else(|_| "11-alpine".to_string())
+}
+
 /// Docker DNS name of replica `index` (see [`TestPostgres::start_replica`]).
 pub fn replica_host(index: usize) -> String {
     format!("replica{index}")
@@ -69,6 +75,7 @@ impl TestPostgres {
             .with_db_name(&database)
             .with_user(&username)
             .with_password(&password)
+            .with_tag(postgres_tag())
             .with_network(network.clone())
             .with_container_name(container_name.clone())
             .with_hostname(hostname)
@@ -88,7 +95,9 @@ impl TestPostgres {
 
         // Under load Docker can report the container ready before its port mapping exists:
         // poll for it (deadline only matters when something is really wrong).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Safety net only: polling returns as soon as it's ready. Container start-up (initdb,
+        // restart) can be slow on a loaded runner, and newer Postgres versions do more at init.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let port = loop {
             match container.get_host_port_ipv4(5432).await {
                 Ok(port) => break port,
@@ -118,7 +127,9 @@ impl TestPostgres {
     /// "Ready" in the log isn't enough on Docker Desktop: the host port forward can still drop
     /// connections for a moment. Poll until a real login works.
     async fn wait_until_accepting_logins(&self) -> anyhow::Result<()> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Safety net only: polling returns as soon as it's ready. Container start-up (initdb,
+        // restart) can be slow on a loaded runner, and newer Postgres versions do more at init.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match tokio_postgres::connect(&self.connection_string(), tokio_postgres::NoTls).await {
                 Ok((client, connection)) => {

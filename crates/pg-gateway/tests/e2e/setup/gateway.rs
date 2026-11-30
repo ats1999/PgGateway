@@ -108,7 +108,9 @@ impl TestGateway {
 async fn wait_until_answering(host: &str, port: u16) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let ssl_request = [0u8, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Safety net only: polling returns as soon as it's ready. Container start-up (initdb,
+        // restart) can be slow on a loaded runner, and newer Postgres versions do more at init.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let answered = async {
             let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
