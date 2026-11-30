@@ -778,13 +778,14 @@ impl PoolManager {
                         wake_at = wake_at.min(deadline);
                     }
 
-                    pool.state.lock().unwrap().waiting += 1;
+                    // A guard, not a plain decrement: the caller may drop this future while it
+                    // waits (e.g. `client_login_timeout`), and the waiter must still be uncounted.
+                    let _waiting = WaitingGuard::new(&pool);
                     tokio::select! {
                         _ = &mut pool_notified => {}
                         _ = &mut db_notified => {}
                         _ = tokio::time::sleep_until(wake_at.into()) => {}
                     }
-                    pool.state.lock().unwrap().waiting -= 1;
                 }
             }
         }
@@ -904,6 +905,23 @@ impl PoolManager {
                 )
             })
             .collect()
+    }
+}
+
+/// Counts one client in `waiting` for as long as it lives.
+struct WaitingGuard<'a>(&'a UserDatabasePool);
+
+impl<'a> WaitingGuard<'a> {
+    fn new(pool: &'a UserDatabasePool) -> Self {
+        pool.state.lock().unwrap().waiting += 1;
+        Self(pool)
+    }
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.waiting = state.waiting.saturating_sub(1);
     }
 }
 

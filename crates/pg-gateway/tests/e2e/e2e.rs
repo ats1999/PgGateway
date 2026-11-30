@@ -1,5 +1,10 @@
 mod setup;
 
 mod admin;
+mod admin_database;
+mod client_login_timeout;
 mod connection;
+mod limits;
 mod pool_mode;
+mod server_queries;
+mod session_timeouts;

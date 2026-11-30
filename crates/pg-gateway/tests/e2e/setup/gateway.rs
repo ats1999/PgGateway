@@ -2,7 +2,7 @@ use std::println;
 
 use anyhow::Result;
 use testcontainers_modules::testcontainers::{
-    core::IntoContainerPort, runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt,
+    core::{IntoContainerPort, WaitFor}, runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt,
 };
 
 use super::postgres::TestPostgres;
@@ -36,6 +36,9 @@ impl TestGateway {
         let container_name = format!("pg-gateway-{}", test_id);
         let container = GenericImage::new(GATEWAY_IMAGE, GATEWAY_TAG)
             .with_exposed_port(GATEWAY_PORT.tcp())
+            // Ready only once it is accepting connections; otherwise a loaded host can hand
+            // out the port mapping (or a test can connect) before the gateway listens.
+            .with_wait_for(WaitFor::message_on_stdout("pg-gateway listening"))
             .with_env_var("PG_GATEWAY_CONFIG", "/etc/pg-gateway/config.hcl")
             .with_copy_to("/etc/pg-gateway/config.hcl", config.into_bytes())
             .with_env_var("NO_COLOR", "1")
@@ -53,6 +56,19 @@ impl TestGateway {
             host,
             port,
         })
+    }
+
+    /// Connect as `user` to logical database `dbname` through the gateway.
+    pub fn connection_string_for(&self, user: &str, password: &str, dbname: &str) -> String {
+        format!(
+            "host={} port={} user={user} password={password} dbname={dbname}",
+            self.host, self.port
+        )
+    }
+
+    /// The gateway's listen address as seen from the test process (for raw TCP clients).
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host, self.port)
     }
 
     pub fn connection_string(&self) -> String {

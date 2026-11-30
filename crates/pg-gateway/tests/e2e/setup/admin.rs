@@ -7,7 +7,12 @@ use super::gateway::TestGateway;
 
 /// Rows of one admin query (simple protocol only, like PgBouncer's console).
 pub async fn rows(gateway: &TestGateway, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-    let (client, connection) = tokio_postgres::connect(&gateway.admin_connection_string(), NoTls)
+    rows_at(&gateway.admin_connection_string(), sql).await
+}
+
+/// [`rows`] through any connection string (e.g. a custom `admin_database` name).
+pub async fn rows_at(connection_string: &str, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+    let (client, connection) = tokio_postgres::connect(connection_string, NoTls)
         .await
         .context("connect to admin console")?;
     let task = tokio::spawn(connection);
@@ -30,13 +35,24 @@ pub struct PoolState {
     pub waiting: i64,
     pub wait_timeouts: i64,
     pub connections_opened: i64,
+    pub closed_in_transaction: i64,
+    pub closed_check_failed: i64,
 }
 
 pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
+    pool_state_for(gateway, None).await
+}
+
+/// [`pool_state`] of one user's pool (`None`: the only pool, for single-user fixtures).
+pub async fn pool_state_for(gateway: &TestGateway, user: Option<&str>) -> Result<PoolState> {
+    let user_filter = user.map(|u| format!(" AND user = '{u}'")).unwrap_or_default();
     let rows = rows(
         gateway,
-        "SELECT active_count, idle_count, waiting_count, wait_timeouts, connections_opened \
-         FROM pools WHERE database = 'pg_gateway_test' AND target = 'primary'",
+        &format!(
+            "SELECT active_count, idle_count, waiting_count, wait_timeouts, connections_opened, \
+             closed_in_transaction, closed_check_failed \
+             FROM pools WHERE database = 'pg_gateway_test' AND target = 'primary'{user_filter}"
+        ),
     )
     .await?;
     let Some(row) = rows.first() else {
@@ -52,6 +68,8 @@ pub async fn pool_state(gateway: &TestGateway) -> Result<PoolState> {
         waiting: n(2)?,
         wait_timeouts: n(3)?,
         connections_opened: n(4)?,
+        closed_in_transaction: n(5)?,
+        closed_check_failed: n(6)?,
     })
 }
 

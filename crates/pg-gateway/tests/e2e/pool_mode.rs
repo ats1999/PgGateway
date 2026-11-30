@@ -10,22 +10,20 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use hcl::Value;
-use tokio::task::JoinHandle;
-use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use super::setup::{
-    admin::{self, PoolState},
-    config::SINGLE_PRIMARY,
-    pg_log::LoggedStatement,
+    admin,
+    client::{tagged, GatewayClient},
+    config::{with_pool_config, SINGLE_PRIMARY},
+    pg_log::{pids_that_ran, position},
     runner,
     test_context::TestContext,
+    wait::{wait_for_logged, wait_for_pool},
 };
 
-const WAIT: Duration = Duration::from_secs(10);
 const RESET_QUERY: &str = "DISCARD ALL";
 
 // ── harness ────────────────────────────────────────────────────────────────────────────
@@ -44,129 +42,6 @@ where
     ];
     let config = with_pool_config(SINGLE_PRIMARY, &overrides)?;
     runner::run(test_name, &config, test).await
-}
-
-/// Set keys in `databases.pg_gateway_test.pool_config` of the fixture.
-fn with_pool_config(config: &str, overrides: &[(&str, Value)]) -> Result<String> {
-    let mut config: Value = hcl::from_str(config).context("parse gateway fixture")?;
-    let pool_config = config
-        .as_object_mut()
-        .and_then(|root| root.get_mut("databases"))
-        .and_then(Value::as_object_mut)
-        .and_then(|databases| databases.get_mut("pg_gateway_test"))
-        .and_then(Value::as_object_mut)
-        .and_then(|database| database.get_mut("pool_config"))
-        .and_then(Value::as_object_mut)
-        .context("fixture has no databases.pg_gateway_test.pool_config")?;
-    for (key, value) in overrides {
-        pool_config.insert((*key).into(), value.clone());
-    }
-    hcl::to_string(&config).context("serialize gateway config")
-}
-
-/// A client connected through the gateway.
-struct GatewayClient {
-    client: Client,
-    task: JoinHandle<()>,
-}
-
-impl GatewayClient {
-    async fn connect(context: &TestContext) -> Result<Self> {
-        let (client, connection) =
-            tokio_postgres::connect(&context.gateway.connection_string(), NoTls).await?;
-        let task = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok(Self { client, task })
-    }
-
-    /// Run `sql` (simple protocol, so Postgres logs it verbatim as `statement: <sql>`).
-    async fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
-        let mut rows = Vec::new();
-        for message in self.client.simple_query(sql).await? {
-            if let SimpleQueryMessage::Row(row) = message {
-                rows.push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Backend pid of the server connection that ran this statement. `tag` makes the statement
-    /// unique in the Postgres log: `SELECT pg_backend_pid(), '<tag>'`.
-    async fn pid(&self, tag: &str) -> Result<i32> {
-        let rows = self.run(&tagged(tag)).await?;
-        rows.first()
-            .and_then(|row| row.first().cloned().flatten())
-            .context("no pid returned")?
-            .parse()
-            .context("pid")
-    }
-
-    async fn show(&self, setting: &str) -> Result<String> {
-        self.run(&format!("SHOW {setting}"))
-            .await?
-            .first()
-            .and_then(|row| row.first().cloned().flatten())
-            .context("SHOW returned nothing")
-    }
-
-    /// Disconnect and wait for the client's connection task to end.
-    async fn close(self) {
-        drop(self.client);
-        let _ = tokio::time::timeout(WAIT, self.task).await;
-    }
-}
-
-fn tagged(tag: &str) -> String {
-    format!("SELECT pg_backend_pid(), '{tag}'")
-}
-
-/// Poll the admin console until the pool reaches the wanted state.
-async fn wait_for_pool(
-    context: &TestContext,
-    what: &str,
-    want: impl Fn(&PoolState) -> bool,
-) -> Result<PoolState> {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let state = admin::pool_state(&context.gateway).await?;
-        if want(&state) {
-            return Ok(state);
-        }
-        if Instant::now() > deadline {
-            bail!("admin pools never reached `{what}`; last state {state:?}");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Poll Postgres' statement log until `sql` has been logged, then return the whole log.
-async fn wait_for_logged(context: &TestContext, sql: &str) -> Result<Vec<LoggedStatement>> {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let statements = context.postgres.statements().await?;
-        if statements.iter().any(|s| s.sql == sql) {
-            return Ok(statements);
-        }
-        if Instant::now() > deadline {
-            bail!("Postgres never logged `{sql}`");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Backend pids that ran exactly `sql`, in log order.
-fn pids_that_ran(log: &[LoggedStatement], sql: &str) -> Vec<i32> {
-    log.iter().filter(|s| s.sql == sql).map(|s| s.pid).collect()
-}
-
-/// Position of the first log entry matching `pid` and `sql` at or after `from`.
-fn position(log: &[LoggedStatement], from: usize, pid: i32, sql: &str) -> Option<usize> {
-    log.iter()
-        .enumerate()
-        .skip(from)
-        .find(|(_, s)| s.pid == pid && s.sql == sql)
-        .map(|(i, _)| i)
 }
 
 /// Fixed-seed xorshift: "random" client order that is the same on every run.

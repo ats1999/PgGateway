@@ -48,3 +48,17 @@ fn parses_simple_and_extended_statements() {
         ]
     );
 }
+
+/// Backend pids that ran exactly `sql`, in log order.
+pub fn pids_that_ran(log: &[LoggedStatement], sql: &str) -> Vec<i32> {
+    log.iter().filter(|s| s.sql == sql).map(|s| s.pid).collect()
+}
+
+/// Position of the first log entry matching `pid` and `sql` at or after `from`.
+pub fn position(log: &[LoggedStatement], from: usize, pid: i32, sql: &str) -> Option<usize> {
+    log.iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, s)| s.pid == pid && s.sql == sql)
+        .map(|(i, _)| i)
+}
