@@ -46,7 +46,13 @@ impl TestGateway {
             .start()
             .await?;
 
-        let host = container.get_host().await?.to_string();
+        // The port below is the IPv4 mapping, so connect over IPv4. `localhost` resolves to
+        // both ::1 and 127.0.0.1 on Linux, and tokio-postgres retries the next address after
+        // any failed login: a client the gateway refuses would log in twice.
+        let host = match container.get_host().await?.to_string().as_str() {
+            "localhost" => "127.0.0.1".to_string(),
+            other => other.to_string(),
+        };
         let port = container.get_host_port_ipv4(GATEWAY_PORT.tcp()).await?;
         wait_until_answering(&host, port).await?;
 
