@@ -1,0 +1,84 @@
+name: postgres-matrix
+
+# The e2e suite against several Postgres versions (the default e2e workflow uses one).
+# The gateway image is built once and shared with every version's job.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1" # weekly, Monday 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  image:
+    name: Build gateway image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build PG Gateway Docker image
+        run: docker build -t pg-gateway:latest -f docker/Dockerfile .
+
+      - name: Save image
+        run: docker save pg-gateway:latest | gzip > pg-gateway-image.tar.gz
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-gateway-image
+          path: pg-gateway-image.tar.gz
+          retention-days: 1
+
+  e2e:
+    name: e2e on Postgres ${{ matrix.postgres }}
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["11-alpine", "13-alpine", "15-alpine", "16-alpine", "17-alpine"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: ./.github/actions/rust-toolchain
+
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: pg-gateway-image
+
+      - name: Load image
+        run: gunzip -c pg-gateway-image.tar.gz | docker load
+
+      - name: Pull Postgres
+        run: docker pull "postgres:${{ matrix.postgres }}"
+
+      - name: Run e2e tests
+        env:
+          PG_E2E_POSTGRES_TAG: ${{ matrix.postgres }}
+        run: cargo test -p pg-gateway --test e2e
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-postgres-${{ matrix.postgres }}
+          path: crates/pg-gateway/test-logs/
+          retention-days: 14
