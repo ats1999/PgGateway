@@ -1,6 +1,6 @@
 name: docker-publish
 
-# Multi-arch (amd64, arm64) image to GitHub Container Registry:
+# Multi-arch (amd64, arm64) image to GitHub Container Registry as ghcr.io/<owner>/pg-gateway:
 # - `main`: after the e2e workflow passed on that commit  -> :main, :sha-<short>
 # - tag `v1.2.3`                                         -> :1.2.3, :1.2, :latest
 
@@ -39,8 +39,8 @@ jobs:
           {
             echo "sha=$sha"
             echo "short_sha=${sha::7}"
-            # GHCR image names must be lowercase.
-            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+            # ghcr.io/<owner>/pg-gateway; GHCR names must be lowercase.
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pg-gateway"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
