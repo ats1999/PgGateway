@@ -49,7 +49,7 @@ CI (`.github/workflows/`):
   `PG_E2E_POSTGRES_TAG=17-alpine cargo test -p pg-gateway --test e2e`.
 - `flaky-test-hunt.yml` — e2e ×N, parallel and serial (nightly, or manual with iterations/filter).
 - `coverage.yml` — cargo-llvm-cov over unit + config tests (e2e runs in Docker, not covered).
-- `docker-publish.yml` — multi-arch image to GHCR: `:main` after e2e passes on main, semver tags on `v*`.
+- `docker-publish.yml` — multi-arch image `ghcr.io/ats1999/pg-gateway`: `:main` after e2e passes on main, semver tags on `v*`.
 - `release.yml` — tag `v*` (must equal the workspace version): Linux gnu/musl and macOS binaries
   + SHA256SUMS on a GitHub Release.
 
