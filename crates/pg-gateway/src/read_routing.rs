@@ -19,8 +19,8 @@
 //! ([`replica_order`]).
 //!
 //! Extended protocol: a `Parse` is classified by its SQL. A named prepared statement is
-//! remembered with the instance it was prepared on, so a later `Bind`/`Describe` that starts a
-//! new leg goes back there. Anything else goes to the primary.
+//! remembered with the instance it was prepared on, so a later `Bind`/`Describe`/`Close` that
+//! starts a new leg goes back there. Anything else goes to the primary.
 
 use std::collections::HashMap;
 
@@ -98,8 +98,9 @@ impl ReadRouter {
                 Some((statement, _)) => self.pinned(statement),
                 None => Route::Primary,
             },
-            // Describe statement ('S') or portal ('P'): only statements are tracked.
-            Some(b'D') if frame.get(5) == Some(&b'S') => match cstring(frame, 6) {
+            // Describe or Close of a statement ('S'; portals aren't tracked): where it was
+            // prepared. Drivers close statements they drop, often as a leg of its own.
+            Some(b'D' | b'C') if frame.get(5) == Some(&b'S') => match cstring(frame, 6) {
                 Some((statement, _)) => self.pinned(statement),
                 None => Route::Primary,
             },
@@ -808,9 +809,13 @@ mod tests {
         assert_eq!(router.route(&bind("", "")), Route::Primary);
         assert_eq!(router.route(&message(b'D', &[b"P", b"\0"])), Route::Primary);
 
-        // Close forgets it.
-        router.observe(&message(b'C', &[b"S", b"s0\0"]), replica);
+        // Closing it goes where it lives (a portal close isn't tracked), then forgets it.
+        let close = message(b'C', &[b"S", b"s0\0"]);
+        assert_eq!(router.route(&close), Route::Pinned(replica));
+        assert_eq!(router.route(&message(b'C', &[b"P", b"\0"])), Route::Primary);
+        router.observe(&close, replica);
         assert_eq!(router.route(&bind("", "s0")), Route::Primary);
+        assert_eq!(router.route(&close), Route::Primary);
     }
 
     fn status(index: usize, active: u32, has_idle: bool, in_backoff: bool) -> ReplicaStatus {

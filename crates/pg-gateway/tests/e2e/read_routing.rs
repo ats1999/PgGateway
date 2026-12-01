@@ -225,9 +225,11 @@ async fn read_routing_sends_every_kind_of_read_to_a_replica() -> Result<()> {
         ensure!(pg.query_one(read, &[&1_i32]).await?.get::<_, i64>(0) == 0);
         ensure!(instances_that_ran(&context, read).await? == ["replica0"]);
 
-        // Gateway: the primary pool was never used.
+        // Gateway: the primary was used only for the client's login (the gateway logs a client
+        // in on a primary connection); every query, prepare, execute and close went to the
+        // replica.
         let primary = pool_at(&context, "primary").await?;
-        ensure!(primary.checkouts == 0, "{primary:?}");
+        ensure!(primary.checkouts == 1, "only the login may use the primary: {primary:?}");
         ensure!(pool_at(&context, "replica[0]").await?.checkouts as usize >= reads.len());
         client.close().await;
         Ok(())
@@ -335,7 +337,7 @@ async fn read_routing_sends_every_kind_of_write_and_command_to_the_primary() -> 
         // Extended-protocol writes.
         let update = "UPDATE items SET grp = $1 WHERE id = $2";
         ensure!(pg.execute(update, &[&5_i32, &10_i32]).await? == 1);
-        let next = "SELECT nextval($1::regclass)";
+        let next = "SELECT nextval($1::text::regclass)";
         pg.query_one(next, &[&"ids"]).await?;
         for sql in [copy_in, copy_out, update, next] {
             ensure!(instances_that_ran(&context, sql).await? == [PRIMARY], "{sql}");
