@@ -108,7 +108,7 @@ There is nothing to turn on: if a database has `replicas`, reads are routed to t
 
 - `INTO` (`SELECT … INTO` creates a table) or `INSERT` / `UPDATE` / `DELETE` / `MERGE` (this also catches data-modifying CTEs);
 - a row lock: `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`;
-- a call to a function with side effects or session state: `nextval`, `setval`, `currval`, `lastval`, `set_config`, `txid_current`, `pg_current_xact_id`, `pg_notify`, `pg_advisory_*`, `pg_try_advisory_*`, `pg_current_wal_*`, replication-slot and backend-control functions, `lo_*`, `dblink*`;
+- a call to a function with side effects or session state: `nextval`, `setval`, `currval`, `lastval`, `set_config`, `txid_current`, `pg_current_xact_id`, `pg_notify`, `pg_advisory_*`, `pg_try_advisory_*`, `pg_current_wal_*`, replication-slot and backend-control functions, `lo_*`, `dblink*` (also when schema-qualified or quoted, e.g. `pg_catalog."nextval"(…)`);
 - the hint `pg_gateway:primary` in a comment (see [Forcing a read to the primary](#forcing-a-read-to-the-primary)).
 
 **Goes to the primary:** everything else, including `BEGIN … COMMIT` as a whole (even `BEGIN READ ONLY`), `SET`, `SHOW`, `EXPLAIN`, DDL, `COPY`, several statements in one query, and anything the gateway can't parse with confidence.

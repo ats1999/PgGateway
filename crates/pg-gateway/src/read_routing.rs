@@ -10,7 +10,8 @@
 //! - one statement, starting with `SELECT`, `WITH`, `VALUES` or `TABLE`;
 //! - no `INTO` (`SELECT … INTO` creates a table), no `INSERT`/`UPDATE`/`DELETE`/`MERGE` (also
 //!   catches data-modifying CTEs), no row locks (`FOR UPDATE/SHARE/NO KEY UPDATE/KEY SHARE`);
-//! - no call to a function with side effects or session state ([`PRIMARY_FUNCTIONS`]);
+//! - no call to a function with side effects or session state ([`PRIMARY_FUNCTIONS`]), by bare,
+//!   schema-qualified or quoted name;
 //! - no `pg_gateway:primary` hint in a comment (escape hatch for user-defined functions that
 //!   write).
 //!
@@ -184,7 +185,10 @@ pub fn classify(sql: &str) -> Route {
                 }
             }
         }
-        if statement.get(i + 1) == Some(&Token::OpenParen) && is_primary_function(word) {
+    }
+    // Function calls, by bare or quoted name (`"nextval"('s')` calls nextval too).
+    for (i, token) in statement.iter().enumerate() {
+        if statement.get(i + 1) == Some(&Token::OpenParen) && token.function_name().is_some_and(is_primary_function) {
             return Route::Primary;
         }
     }
@@ -208,11 +212,24 @@ fn is_primary_function(name: &str) -> bool {
 pub(crate) enum Token {
     /// Unquoted identifier or keyword, lowercased.
     Word(String),
+    /// Quoted identifier (`"name"`), case kept, `""` unescaped. Never a keyword, but can name
+    /// a function.
+    QuotedIdent(String),
     OpenParen,
     Semicolon,
     /// Anything else that matters only as "not a word": literals, quoted identifiers,
     /// operators, numbers, parameters.
     Other,
+}
+
+impl Token {
+    /// The name this token gives a function when followed by `(`.
+    pub(crate) fn function_name(&self) -> Option<&str> {
+        match self {
+            Token::Word(name) | Token::QuotedIdent(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct Tokens {
@@ -272,8 +289,9 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
                 tokens.push(Token::Other);
             }
             b'"' => {
+                let start = i;
                 i = skip_quoted(bytes, i, b'"', false)?;
-                tokens.push(Token::Other);
+                tokens.push(Token::QuotedIdent(sql[start + 1..i - 1].replace("\"\"", "\"")));
             }
             b'$' => {
                 // Dollar quote `$tag$…$tag$`, or a parameter `$1`.
@@ -507,6 +525,252 @@ mod tests {
         let router = ReadRouter::default();
         assert_eq!(router.route(&parse("s0", "/* pg_gateway:primary */ SELECT 1")), Route::Primary);
         assert_eq!(router.route(&parse("s0", "SELECT 1")), Route::Replica);
+    }
+
+    /// Assert every statement in `cases` routes to `want`, reporting all mismatches at once.
+    fn assert_routes(want: Route, cases: &[&str]) {
+        let wrong: Vec<_> = cases.iter().filter(|sql| classify(sql) != want).collect();
+        assert!(wrong.is_empty(), "expected {want:?} for: {wrong:#?}");
+    }
+
+    #[test]
+    fn every_kind_of_read_goes_to_a_replica() {
+        assert_routes(
+            Route::Replica,
+            &[
+                // Clauses.
+                "SELECT DISTINCT a FROM t",
+                "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC",
+                "SELECT a, count(*) FROM t GROUP BY a HAVING count(*) > 1",
+                "SELECT a, b, sum(c) FROM t GROUP BY ROLLUP (a, b)",
+                "SELECT a, sum(c) FROM t GROUP BY GROUPING SETS ((a), ())",
+                "SELECT a, b FROM t GROUP BY CUBE (a, b)",
+                "SELECT a FROM t ORDER BY a NULLS LAST LIMIT 10 OFFSET 20",
+                "SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS ONLY",
+                "SELECT a FROM t ORDER BY a FETCH FIRST 5 ROWS WITH TIES",
+                "SELECT * FROM t TABLESAMPLE SYSTEM (10) REPEATABLE (42)",
+                "SELECT a, rank() OVER w FROM t WINDOW w AS (PARTITION BY b ORDER BY c)",
+                "SELECT a, sum(b) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t",
+                "SELECT count(*) FILTER (WHERE a > 1) FROM t",
+                "SELECT CASE WHEN a > 0 THEN 'pos' ELSE 'neg' END FROM t",
+                "SELECT a FROM ONLY parent",
+                // Joins and subqueries.
+                "SELECT * FROM a JOIN b USING (id) LEFT JOIN c ON c.id = a.id",
+                "SELECT * FROM a NATURAL FULL OUTER JOIN b CROSS JOIN c",
+                "SELECT * FROM a, LATERAL (SELECT * FROM b WHERE b.a = a.id LIMIT 1) s",
+                "SELECT * FROM t WHERE id IN (SELECT id FROM u) AND EXISTS (SELECT 1 FROM v)",
+                "SELECT (SELECT max(a) FROM t) AS m",
+                "SELECT * FROM (SELECT a FROM t) AS s WHERE a = ANY (ARRAY[1, 2])",
+                // Set operations.
+                "SELECT 1 UNION SELECT 2",
+                "SELECT a FROM t UNION ALL SELECT a FROM u INTERSECT SELECT a FROM v EXCEPT SELECT a FROM w",
+                // CTEs.
+                "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r",
+                "WITH x AS MATERIALIZED (SELECT 1), y AS NOT MATERIALIZED (SELECT 2) SELECT * FROM x, y",
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t) SEARCH DEPTH FIRST BY n SET ord SELECT * FROM t LIMIT 3",
+                // VALUES and TABLE.
+                "VALUES (1, 'a'), (2, 'b') ORDER BY 1",
+                "TABLE public.accounts",
+                // Built-in read functions and set-returning functions.
+                "SELECT * FROM generate_series(1, 10) AS g(n)",
+                "SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY",
+                "SELECT row_to_json(t), jsonb_build_object('a', 1) -> 'a' FROM t",
+                "SELECT version(), current_user, session_user, current_database()",
+                "SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn()",
+                "SELECT has_table_privilege('t', 'select'), pg_size_pretty(pg_relation_size('t'))",
+                "SELECT pg_sleep_for('1 second')",
+                "SELECT * FROM pg_stat_activity WHERE state = 'active'",
+                "SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'r'",
+                "SELECT my_read_only_function(1)", // user functions are assumed read-only
+                // Literals, casts, operators, parameters.
+                "SELECT '{\"a\": 1}'::jsonb @> '{\"a\": 1}', ARRAY[1, 2] || 3, 1::numeric(10, 2)",
+                "SELECT B'0101', X'1F', U&'d\\0061t', E'tab\\there', 'é', $q$ it's $q$",
+                "SELECT $1::int + $2, $3::text",
+                "SELECT interval '1 day' + now(), date '2026-01-01', CAST('1' AS int)",
+                // Identifiers that merely contain or quote write words.
+                "SELECT updated_at, inserted_by, deleted, merged_into, for_update FROM t",
+                "SELECT \"update\", \"Insert\", \"into\" FROM \"Delete\"",
+                "SELECT \"my\"\"nextval\"('s')",
+                "SELECT \"NEXTVAL\"('s')", // quoted names keep their case: not nextval
+                "SELECT key, share, no FROM t",
+                // Formatting.
+                "select\n\ta\nfrom\n\tt",
+                "SELECT/**/1",
+                "  SELECT 1  ;  ",
+            ],
+        );
+    }
+
+    #[test]
+    fn every_kind_of_write_goes_to_the_primary() {
+        assert_routes(
+            Route::Primary,
+            &[
+                // DML, plain and with every clause that can carry a write.
+                "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = excluded.a RETURNING *",
+                "INSERT INTO t SELECT * FROM u",
+                "INSERT INTO t DEFAULT VALUES",
+                "UPDATE t SET a = 1 FROM u WHERE t.id = u.id RETURNING t.*",
+                "DELETE FROM t USING u WHERE t.id = u.id",
+                "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.a)",
+                "COPY t FROM STDIN",
+                "COPY t (a, b) FROM '/tmp/data.csv' WITH (FORMAT csv)",
+                "TRUNCATE t RESTART IDENTITY CASCADE",
+                // Writes hidden in a read-shaped statement.
+                "SELECT * INTO new_table FROM t",
+                "SELECT * INTO TEMP TABLE tmp FROM t",
+                "WITH x AS (SELECT 1) SELECT * INTO new_table FROM x",
+                "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+                "WITH x AS (SELECT id FROM t) UPDATE u SET a = 1 WHERE id IN (SELECT id FROM x)",
+                "WITH x AS (SELECT id FROM t) DELETE FROM u WHERE id IN (SELECT id FROM x)",
+                "WITH x AS (UPDATE t SET a = 1 RETURNING id) SELECT * FROM x",
+                "WITH a AS (SELECT 1), b AS (DELETE FROM t RETURNING *) SELECT * FROM a, b",
+                "WITH s AS (SELECT 1 AS id) MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE",
+                "SELECT * FROM (SELECT * FROM t FOR UPDATE) s",
+                "SELECT * FROM t FOR UPDATE OF t NOWAIT",
+                "SELECT * FROM t FOR SHARE SKIP LOCKED",
+                "SELECT * FROM t\nFOR\nUPDATE",
+                "SELECT * FROM t FOR /* lock */ UPDATE",
+                "SELECT * FROM t for no key update",
+                "VALUES (nextval('s'))",
+                // Write / lock / session-state functions, in every spelling.
+                "SELECT \"nextval\"('s')",
+                "SELECT pg_catalog.\"nextval\"('s')",
+                "SELECT nextval /* c */ ('s')",
+                "SELECT * FROM nextval('s')",
+                "SELECT pg_advisory_xact_lock(1), pg_advisory_unlock_all()",
+                "SELECT pg_try_advisory_lock_shared(1)",
+                "SELECT txid_current_if_assigned(), pg_current_xact_id(), pg_current_xact_id_if_assigned()",
+                "SELECT pg_switch_wal(), pg_create_restore_point('x'), pg_current_wal_insert_lsn()",
+                "SELECT pg_terminate_backend(1), pg_cancel_backend(1)",
+                "SELECT pg_reload_conf(), pg_rotate_logfile()",
+                "SELECT pg_create_physical_replication_slot('s'), pg_drop_replication_slot('s')",
+                "SELECT pg_logical_emit_message(true, 'p', 'm')",
+                "SELECT lo_create(0), lo_unlink(1), lo_export(1, '/tmp/x')",
+                "SELECT dblink_exec('conn', 'DELETE FROM t')",
+            ],
+        );
+    }
+
+    #[test]
+    fn every_non_select_command_goes_to_the_primary() {
+        // One of each command in PostgreSQL's SQL command reference that isn't a plain query.
+        assert_routes(
+            Route::Primary,
+            &[
+                // Transactions and savepoints.
+                "BEGIN",
+                "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE",
+                "START TRANSACTION READ ONLY",
+                "SAVEPOINT s1",
+                "RELEASE SAVEPOINT s1",
+                "ROLLBACK TO SAVEPOINT s1",
+                "COMMIT",
+                "END",
+                "ROLLBACK",
+                "ABORT",
+                "PREPARE TRANSACTION 'tx1'",
+                "COMMIT PREPARED 'tx1'",
+                "ROLLBACK PREPARED 'tx1'",
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                "SET CONSTRAINTS ALL DEFERRED",
+                // Session state.
+                "SET search_path = app, public",
+                "SET LOCAL statement_timeout = 0",
+                "SET ROLE reporting",
+                "SET SESSION AUTHORIZATION DEFAULT",
+                "RESET ALL",
+                "DISCARD ALL",
+                "SHOW search_path",
+                "SHOW ALL",
+                "LOAD 'auto_explain'",
+                // Prepared statements and cursors (SQL level).
+                "PREPARE p (int) AS SELECT * FROM t WHERE id = $1",
+                "EXECUTE p (1)",
+                "DEALLOCATE p",
+                "DEALLOCATE ALL",
+                "DECLARE c CURSOR WITH HOLD FOR SELECT * FROM t",
+                "FETCH 10 FROM c",
+                "MOVE NEXT IN c",
+                "CLOSE c",
+                // Notifications.
+                "LISTEN channel",
+                "NOTIFY channel, 'payload'",
+                "UNLISTEN *",
+                // Procedures and anonymous blocks.
+                "CALL do_work(1)",
+                "DO $$ BEGIN PERFORM 1; END $$",
+                "DO LANGUAGE plpgsql $body$ BEGIN INSERT INTO t VALUES (1); END $body$",
+                // DDL.
+                "CREATE TABLE t (id int PRIMARY KEY)",
+                "CREATE TEMP TABLE tmp (id int)",
+                "CREATE UNLOGGED TABLE u (id int)",
+                "CREATE TABLE t2 AS SELECT * FROM t",
+                "CREATE INDEX CONCURRENTLY t_a ON t (a)",
+                "CREATE VIEW v AS SELECT * FROM t",
+                "CREATE MATERIALIZED VIEW mv AS SELECT * FROM t",
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+                "CREATE SEQUENCE s",
+                "CREATE SCHEMA app",
+                "CREATE EXTENSION IF NOT EXISTS pgcrypto",
+                "CREATE TYPE mood AS ENUM ('ok', 'sad')",
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
+                "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+                "CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+                "CREATE POLICY pol ON t USING (true)",
+                "CREATE ROLE r LOGIN",
+                "CREATE DATABASE d",
+                "CREATE PUBLICATION pub FOR ALL TABLES",
+                "CREATE SUBSCRIPTION sub CONNECTION 'host=x' PUBLICATION pub",
+                "ALTER TABLE t ADD COLUMN b text",
+                "ALTER SYSTEM SET work_mem = '8MB'",
+                "ALTER ROLE r SET search_path = app",
+                "ALTER DATABASE d SET default_transaction_read_only = on",
+                "DROP TABLE IF EXISTS t CASCADE",
+                "COMMENT ON TABLE t IS 'select'",
+                "SECURITY LABEL ON TABLE t IS 'x'",
+                "GRANT SELECT ON t TO r",
+                "REVOKE ALL ON t FROM r",
+                "REASSIGN OWNED BY r TO s",
+                "DROP OWNED BY r",
+                "IMPORT FOREIGN SCHEMA s FROM SERVER srv INTO local",
+                // Maintenance.
+                "VACUUM (ANALYZE) t",
+                "VACUUM FULL",
+                "ANALYZE t",
+                "CLUSTER t USING t_pkey",
+                "REINDEX TABLE t",
+                "CHECKPOINT",
+                "LOCK TABLE t IN ACCESS EXCLUSIVE MODE",
+                // Data export: COPY TO runs on the primary too (only SELECT-family statements are
+                // routed).
+                "COPY t TO STDOUT",
+                "COPY (SELECT * FROM t) TO STDOUT WITH (FORMAT csv)",
+            ],
+        );
+    }
+
+    #[test]
+    fn read_only_statements_the_classifier_cannot_prove_safe_go_to_the_primary() {
+        // Conservative on purpose: when in doubt, the primary. Each of these only reads, but
+        // the shape is outside what the classifier accepts.
+        assert_routes(
+            Route::Primary,
+            &[
+                "(SELECT 1)",
+                "(SELECT 1) UNION (SELECT 2)",
+                "EXPLAIN SELECT * FROM t",
+                "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM t",
+                "SELECT t.update FROM t", // a write keyword used as a column name
+                "SELECT 1 AS insert",
+                "SELECT currval('s')",    // session state: only meaningful where nextval ran
+                "SELECT 1; SELECT 2",     // several statements
+                "SELECT 'a' -- fine\n; SELECT 'b'",
+                "SELECT \"unterminated FROM t",
+                "SELECT $tag$ unterminated",
+                "SELECT E'unterminated \\'",
+            ],
+        );
     }
 
     #[test]

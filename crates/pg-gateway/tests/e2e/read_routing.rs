@@ -13,6 +13,7 @@
 //! - Postgres: each instance's statement log.
 
 use anyhow::{ensure, Context, Result};
+use futures_util::{SinkExt, TryStreamExt};
 
 use super::setup::{
     admin,
@@ -23,6 +24,7 @@ use super::setup::{
         who_answers, PRIMARY, WHO,
     },
     runner,
+    test_context::TestContext,
     wait::wait_until,
 };
 
@@ -168,6 +170,180 @@ async fn read_routing_routes_extended_protocol_queries_and_prepared_statements()
         ensure!(pg.execute("INSERT INTO items VALUES ($1)", &[&5_i32]).await? == 1);
         ensure!(instances_that_ran(&context, "INSERT INTO items VALUES ($1)").await? == [PRIMARY]);
         ensure!(instances_that_ran(&context, &format!("SELECT {WHO}, 'prepared'")).await? == ["replica0"]);
+        client.close().await;
+        Ok(())
+    })
+    .await
+}
+
+// ── every kind of statement ───────────────────────────────────────────────────────────
+
+/// Run each statement through the gateway (simple protocol, so Postgres logs it verbatim) and
+/// check it succeeded and ran on `expected` only.
+async fn run_each_on(context: &TestContext, client: &GatewayClient, expected: &str, statements: &[&str]) -> Result<()> {
+    for sql in statements {
+        client.run(sql).await.with_context(|| format!("`{sql}` through the gateway"))?;
+        let ran = instances_that_ran(context, sql).await?;
+        ensure!(ran == [expected], "`{sql}` ran on {ran:?}, expected only {expected}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_routing_sends_every_kind_of_read_to_a_replica() -> Result<()> {
+    let config = routing_config(&["replica0"], &[])?;
+    runner::run_with_replicas("read_routing_sends_every_kind_of_read_to_a_replica", &config, 1, |context| async move {
+        on_every_instance(&context, "CREATE TABLE items (id int, grp int); CREATE TABLE other (id int)").await?;
+        let client = GatewayClient::connect(&context).await?;
+
+        let reads = [
+            "SELECT DISTINCT grp FROM items ORDER BY grp",
+            "SELECT DISTINCT ON (grp) grp, id FROM items ORDER BY grp, id DESC",
+            "SELECT grp, count(*) FROM items GROUP BY ROLLUP (grp) HAVING count(*) >= 0",
+            "SELECT id, rank() OVER (PARTITION BY grp ORDER BY id) FROM items",
+            "SELECT count(*) FILTER (WHERE grp > 1) FROM items",
+            "SELECT * FROM items JOIN other USING (id) LEFT JOIN other o2 ON o2.id = items.id",
+            "SELECT * FROM items i, LATERAL (SELECT * FROM other o WHERE o.id = i.id LIMIT 1) s",
+            "SELECT id FROM items WHERE id IN (SELECT id FROM other) OR EXISTS (SELECT 1 FROM other)",
+            "SELECT (SELECT max(id) FROM other) AS scalar_subquery",
+            "SELECT id FROM items UNION SELECT id FROM other EXCEPT SELECT 0",
+            "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT count(*) FROM r",
+            "WITH x AS (SELECT id FROM items) SELECT count(*) FROM x",
+            "VALUES (1, 'values-read'), (2, 'b')",
+            "TABLE items",
+            "SELECT * FROM generate_series(1, 3) AS g(n)",
+            "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'items'",
+            "SELECT pg_is_in_recovery(), version(), current_user",
+            "SELECT \"id\" FROM \"items\" WHERE 'insert into x; delete' <> '' -- update in a comment",
+            "SELECT $$ for update $$, E'it\\'s', '{\"a\": 1}'::jsonb -> 'a'",
+        ];
+        run_each_on(&context, &client, "replica0", &reads).await?;
+
+        // Extended protocol: a parameterised read is prepared and executed on the replica.
+        let read = "SELECT count(*) FROM items JOIN other USING (id) WHERE items.grp = $1";
+        let pg = client.inner();
+        ensure!(pg.query_one(read, &[&1_i32]).await?.get::<_, i64>(0) == 0);
+        ensure!(instances_that_ran(&context, read).await? == ["replica0"]);
+
+        // Gateway: the primary pool was never used.
+        let primary = pool_at(&context, "primary").await?;
+        ensure!(primary.checkouts == 0, "{primary:?}");
+        ensure!(pool_at(&context, "replica[0]").await?.checkouts as usize >= reads.len());
+        client.close().await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn read_routing_sends_every_kind_of_write_and_command_to_the_primary() -> Result<()> {
+    let config = routing_config(&["replica0"], &[])?;
+    runner::run_with_replicas("read_routing_sends_every_kind_of_write_and_command_to_the_primary", &config, 1, |context| async move {
+        on_every_instance(
+            &context,
+            "CREATE TABLE items (id int PRIMARY KEY, grp int); CREATE SEQUENCE ids; \
+             CREATE PROCEDURE add_item(i int) LANGUAGE sql AS $$ INSERT INTO items VALUES (i, 0) $$",
+        )
+        .await?;
+        let client = GatewayClient::connect(&context).await?;
+
+        // Writes fail on the read-only replica, so each succeeding is a second proof.
+        let writes = [
+            // DML.
+            "INSERT INTO items VALUES (1, 1)",
+            "INSERT INTO items VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET grp = excluded.grp RETURNING id",
+            "UPDATE items SET grp = 3 WHERE id = 1",
+            "DELETE FROM items WHERE id = 99",
+            // Writes hidden in read-shaped statements.
+            "WITH x AS (SELECT 2 AS id) INSERT INTO items SELECT id, 0 FROM x",
+            "WITH moved AS (DELETE FROM items WHERE id = 2 RETURNING id) SELECT count(*) FROM moved",
+            "SELECT id INTO items_copy FROM items",
+            "SELECT * FROM items FOR SHARE",
+            "SELECT * FROM items FOR NO KEY UPDATE SKIP LOCKED",
+            // Functions that write or take locks, in every spelling.
+            "SELECT nextval('ids')",
+            "SELECT \"nextval\"('ids')",
+            "SELECT pg_catalog.nextval('ids')",
+            "VALUES (nextval('ids'))",
+            "SELECT setval('ids', 10)",
+            "SELECT pg_advisory_xact_lock(7)",
+            "SELECT txid_current()",
+            "SELECT pg_notify('routing', 'select')",
+            // Procedures and anonymous blocks.
+            "CALL add_item(3)",
+            "DO $$ BEGIN INSERT INTO items VALUES (4, 0); END $$",
+            // DDL.
+            "CREATE TABLE items_as AS SELECT * FROM items",
+            "TRUNCATE items_as",
+            "CREATE INDEX items_grp ON items (grp)",
+            "CREATE VIEW items_view AS SELECT * FROM items",
+            "CREATE MATERIALIZED VIEW items_mv AS SELECT * FROM items",
+            "REFRESH MATERIALIZED VIEW items_mv",
+            "ALTER TABLE items ADD COLUMN note text",
+            "COMMENT ON TABLE items IS 'select only'",
+            "GRANT SELECT ON items TO PUBLIC",
+            "REVOKE SELECT ON items FROM PUBLIC",
+            "DROP VIEW items_view",
+            // Maintenance.
+            "VACUUM items",
+            "ANALYZE items",
+            "REINDEX TABLE items",
+            "CLUSTER items USING items_pkey",
+        ];
+        run_each_on(&context, &client, PRIMARY, &writes).await?;
+
+        // Commands that change no data but aren't plain queries: the primary too.
+        let commands = [
+            "SET search_path = public",
+            "SHOW search_path",
+            "RESET search_path",
+            "EXPLAIN SELECT * FROM items",
+            "LISTEN routing",
+            "NOTIFY routing, 'x'",
+            "UNLISTEN routing",
+            // SQL-level prepared statements and cursors: every step on the primary, so they
+            // meet again on its connection.
+            "PREPARE by_id (int) AS SELECT * FROM items WHERE id = $1",
+            "EXECUTE by_id (1)",
+            "DEALLOCATE by_id",
+            "DECLARE held CURSOR WITH HOLD FOR SELECT id FROM items",
+            "FETCH 1 FROM held",
+            "CLOSE held",
+            // Read-only, but outside what the classifier proves safe.
+            "(SELECT id FROM items)",
+            "SELECT currval('ids')",
+            // Transactions and savepoints, started with a read-only transaction.
+            "START TRANSACTION READ ONLY",
+            "SAVEPOINT s1",
+            "SELECT count(*) FROM items",
+            "ROLLBACK TO SAVEPOINT s1",
+            "RELEASE SAVEPOINT s1",
+            "COMMIT",
+        ];
+        run_each_on(&context, &client, PRIMARY, &commands).await?;
+
+        // COPY in both directions (tokio-postgres sends COPY with the extended protocol).
+        let pg = client.inner();
+        let copy_in = "COPY items (id, grp) FROM STDIN";
+        let sink = pg.copy_in(copy_in).await?;
+        futures_util::pin_mut!(sink);
+        sink.send(bytes::Bytes::from_static(b"10\t1\n11\t1\n")).await?;
+        ensure!(sink.finish().await? == 2);
+        let copy_out = "COPY items (id) TO STDOUT";
+        let out: Vec<bytes::Bytes> = pg.copy_out(copy_out).await?.try_collect().await?;
+        ensure!(out.concat().split(|b| *b == b'\n').any(|line| line == b"11"), "copied rows include 11");
+        // Extended-protocol writes.
+        let update = "UPDATE items SET grp = $1 WHERE id = $2";
+        ensure!(pg.execute(update, &[&5_i32, &10_i32]).await? == 1);
+        let next = "SELECT nextval($1::regclass)";
+        pg.query_one(next, &[&"ids"]).await?;
+        for sql in [copy_in, copy_out, update, next] {
+            ensure!(instances_that_ran(&context, sql).await? == [PRIMARY], "{sql}");
+        }
+
+        // Gateway: the replica pool was never used.
+        let replica = pool_at(&context, "replica[0]").await?;
+        ensure!(replica.checkouts == 0 && replica.connections_opened == 0, "{replica:?}");
         client.close().await;
         Ok(())
     })

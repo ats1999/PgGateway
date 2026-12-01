@@ -99,7 +99,7 @@ pub fn classify_sql(sql: &str) -> StateEffect {
         matches!(statement.first(), Some(Token::Word(w)) if STATE_STARTERS.contains(&w.as_str()))
     };
     let calls_set_config = words.windows(2).any(|pair| {
-        matches!(pair, [Token::Word(w), Token::OpenParen] if w == "set_config")
+        matches!(pair, [name, Token::OpenParen] if name.function_name() == Some("set_config"))
     });
 
     let changing: Vec<&&[Token]> = statements.iter().filter(|s| starts_with_state_change(s)).collect();
@@ -430,6 +430,8 @@ mod tests {
             "SELECT 1; SET a = 1",
             "SET a = 1; SELECT 1",
             "SELECT set_config('a.b', '1', false)",
+            "SELECT \"set_config\"('a.b', '1', false)",
+            "SELECT pg_catalog.\"set_config\"('a.b', '1', false)",
             "SET a",
             "SET 'unterminated",
         ] {
