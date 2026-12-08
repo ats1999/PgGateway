@@ -1,6 +1,6 @@
 # PgGateway
 
-PgGateway is a PostgreSQL-aware proxy that sits between applications and Postgres (primary + replicas). Clients connect to the gateway; it speaks the Postgres wire protocol, pools upstream connections, splits reads from writes, and enforces traffic limits.
+PgGateway is a PostgreSQL wire-protocol-compatible proxy written in Rust that provides connection pooling, intelligent read/write query routing, replica load balancing, health checks, automatic failover, per-user/database rate limiting, and session SET tracking.
 
 > ## 🚧 Work in Progress - PgGateway is not yet ready for production use.
 
