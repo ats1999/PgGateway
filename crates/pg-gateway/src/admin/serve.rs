@@ -48,7 +48,12 @@ async fn handle_admin_message(
             let store = gateway.admin_store();
             let clients = gateway.clients().snapshot().await;
             store
-                .refresh(gateway.config(), gateway.pools(), &clients, gateway.traffic())
+                .refresh(
+                    gateway.config(),
+                    gateway.pools(),
+                    &clients,
+                    gateway.traffic(),
+                )
                 .await?;
             match store.query(sql) {
                 Ok((columns, rows)) => {
@@ -60,8 +65,11 @@ async fn handle_admin_message(
             }
         }
         _ => {
-            write_error_response(client, "only simple query protocol is supported on admin db")
-                .await?;
+            write_error_response(
+                client,
+                "only simple query protocol is supported on admin db",
+            )
+            .await?;
         }
     }
     Ok(())

@@ -39,10 +39,7 @@ pub async fn read_startup_request(
     let mut raw = BytesMut::with_capacity(len as usize);
     raw.put_u32(len as u32);
     raw.resize(len as usize, 0);
-    reader
-        .read_exact(&mut raw[4..])
-        .await
-        .map_err(map_eof)?;
+    reader.read_exact(&mut raw[4..]).await.map_err(map_eof)?;
     let raw = raw.freeze();
 
     match startup_code(&raw)? {

@@ -64,7 +64,11 @@ impl TestPostgres {
         Ok(instance)
     }
 
-    async fn start_instance(test_id: &str, hostname: &str, extra_args: &[&str]) -> anyhow::Result<Self> {
+    async fn start_instance(
+        test_id: &str,
+        hostname: &str,
+        extra_args: &[&str],
+    ) -> anyhow::Result<Self> {
         let network = format!("pg-gateway-network-{}", test_id);
         let container_name = format!("pg-gateway-{hostname}-{}", test_id);
         let username = "ats1999".to_string();
@@ -84,11 +88,18 @@ impl TestPostgres {
             .with_cmd(
                 // `cluster_name` lets a client see which instance answered:
                 // `SELECT current_setting('cluster_name')`.
-                ["-c", "fsync=off", "-c", "log_statement=all", "-c", &format!("cluster_name={hostname}")]
-                    .into_iter()
-                    .map(str::to_string)
-                    .chain(extra_args.iter().map(|arg| arg.to_string()))
-                    .collect::<Vec<_>>(),
+                [
+                    "-c",
+                    "fsync=off",
+                    "-c",
+                    "log_statement=all",
+                    "-c",
+                    &format!("cluster_name={hostname}"),
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .chain(extra_args.iter().map(|arg| arg.to_string()))
+                .collect::<Vec<_>>(),
             )
             .start()
             .await?;

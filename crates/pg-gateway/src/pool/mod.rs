@@ -24,8 +24,8 @@ pub use key::PoolKey;
 
 use crate::config::{GatewayConfig, PoolMode, UpstreamTarget};
 use crate::connection::ServerConnection;
-use crate::pool_config::ResolvedPoolSettings;
 use crate::health::{self, ProbeTarget, ReplicaHealth};
+use crate::pool_config::ResolvedPoolSettings;
 use crate::read_routing::{replica_order, ReplicaStatus};
 use crate::session_settings::{classify_sql, Settings, StateEffect};
 
@@ -102,6 +102,46 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+#[derive(Clone, Copy)]
+enum CloseReason {
+    IdleTimeout,
+    Dead,
+    Evicted,
+    InTransaction,
+    ResetFailed,
+    MaxIdle,
+    CheckFailed,
+    ReplicaDown,
+}
+
+impl CloseReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleTimeout => "idle_timeout",
+            Self::Dead => "dead",
+            Self::Evicted => "evicted",
+            Self::InTransaction => "in_transaction",
+            Self::ResetFailed => "reset_failed",
+            Self::MaxIdle => "max_idle",
+            Self::CheckFailed => "check_failed",
+            Self::ReplicaDown => "replica_down",
+        }
+    }
+
+    fn counter(self, stats: &PoolStats) -> &AtomicU64 {
+        match self {
+            Self::IdleTimeout => &stats.closed_idle_timeout,
+            Self::Dead => &stats.closed_dead,
+            Self::Evicted => &stats.closed_evicted,
+            Self::InTransaction => &stats.closed_in_transaction,
+            Self::ResetFailed => &stats.closed_reset_failed,
+            Self::MaxIdle => &stats.closed_max_idle,
+            Self::CheckFailed => &stats.closed_check_failed,
+            Self::ReplicaDown => &stats.closed_replica_down,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PoolState {
     idle: Vec<IdleEntry>,
@@ -154,7 +194,6 @@ impl DatabaseState {
     pub fn server_connections(&self) -> u32 {
         *self.server_connections.lock().unwrap()
     }
-
 }
 
 /// What a checkout attempt produced.
@@ -277,9 +316,17 @@ impl UserDatabasePool {
     }
 
     /// Drop one upstream connection that is no longer counted anywhere else.
-    fn close(&self, stream: TcpStream, reason: &AtomicU64) {
+    fn close(&self, stream: TcpStream, reason: CloseReason) {
         drop(stream);
-        bump(reason);
+        bump(reason.counter(&self.stats));
+        debug!(
+            user = %self.key.user,
+            database = %self.key.database,
+            target = %self.key.target,
+            upstream = %self.upstream,
+            reason = reason.as_str(),
+            "pool: closed upstream connection"
+        );
         self.database.release();
         self.notify.notify_waiters();
     }
@@ -292,12 +339,16 @@ impl UserDatabasePool {
             let mut state = self.state.lock().unwrap();
             let mut picked = None;
             if let Some(wanted) = wanted {
-                if let Some(at) = state.idle.iter().rposition(|entry| &entry.settings == wanted) {
+                if let Some(at) = state
+                    .idle
+                    .iter()
+                    .rposition(|entry| &entry.settings == wanted)
+                {
                     let entry = state.idle.remove(at);
                     if self.is_idle_expired(&entry) {
-                        expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                        expired.push((entry.stream, CloseReason::IdleTimeout));
                     } else if health::is_dead(&entry.stream) {
-                        expired.push((entry.stream, &self.stats.closed_dead));
+                        expired.push((entry.stream, CloseReason::Dead));
                     } else {
                         if !wanted.is_empty() {
                             bump(&self.stats.settings_matched);
@@ -311,11 +362,11 @@ impl UserDatabasePool {
             while picked.is_none() {
                 let Some(entry) = state.idle.pop() else { break };
                 if self.is_idle_expired(&entry) {
-                    expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                    expired.push((entry.stream, CloseReason::IdleTimeout));
                     continue;
                 }
                 if health::is_dead(&entry.stream) {
-                    expired.push((entry.stream, &self.stats.closed_dead));
+                    expired.push((entry.stream, CloseReason::Dead));
                     continue;
                 }
                 picked = Some(entry);
@@ -357,7 +408,7 @@ impl UserDatabasePool {
     }
 
     /// Close every idle connection (its instance went down); returns how many.
-    fn close_all_idle(&self, reason: &AtomicU64) -> usize {
+    fn close_all_idle(&self, reason: CloseReason) -> usize {
         let idle: Vec<IdleEntry> = std::mem::take(&mut self.state.lock().unwrap().idle);
         let closed = idle.len();
         for entry in idle {
@@ -395,21 +446,21 @@ impl UserDatabasePool {
             // Oldest idle first.
             state.idle.remove(0)
         };
-        self.close(entry.stream, &self.stats.closed_evicted);
+        self.close(entry.stream, CloseReason::Evicted);
         true
     }
 
     /// Close idle connections past `server_idle_timeout`.
     pub fn prune_idle(&self) -> usize {
-        let expired: Vec<(TcpStream, &AtomicU64)> = {
+        let expired: Vec<(TcpStream, CloseReason)> = {
             let mut state = self.state.lock().unwrap();
             let mut keep = Vec::with_capacity(state.idle.len());
             let mut expired = Vec::new();
             for entry in state.idle.drain(..) {
                 if self.is_idle_expired(&entry) {
-                    expired.push((entry.stream, &self.stats.closed_idle_timeout));
+                    expired.push((entry.stream, CloseReason::IdleTimeout));
                 } else if health::is_dead(&entry.stream) {
-                    expired.push((entry.stream, &self.stats.closed_dead));
+                    expired.push((entry.stream, CloseReason::Dead));
                 } else {
                     keep.push(entry);
                 }
@@ -467,11 +518,6 @@ impl UserDatabasePool {
             {
                 Ok((server, auth_flight)) => {
                     slot.attach_idle(server.into_tcp(), auth_flight);
-                    trace!(
-                        user = %self.key.user,
-                        database = %self.key.database,
-                        "pool: opened connection for min_pool_size"
-                    );
                 }
                 Err(error) => {
                     warn!(
@@ -500,7 +546,7 @@ impl UserDatabasePool {
         // A client that left mid-transaction leaves server state nobody can clean up safely.
         if state == ConnectionState::InTransaction {
             trace!(user = %self.key.user, "pool: closing connection released inside a transaction");
-            self.close_active(stream, &self.stats.closed_in_transaction);
+            self.close_active(stream, CloseReason::InTransaction);
             return;
         }
 
@@ -528,7 +574,7 @@ impl UserDatabasePool {
                     database = %self.key.database,
                     "pool: `{reset}` failed on release, closing connection: {error:?}"
                 );
-                self.close_active(server.into_tcp(), &self.stats.closed_reset_failed);
+                self.close_active(server.into_tcp(), CloseReason::ResetFailed);
                 return;
             }
         }
@@ -550,13 +596,13 @@ impl UserDatabasePool {
             }
         };
         match surplus {
-            Some(stream) => self.close(stream, &self.stats.closed_max_idle),
+            Some(stream) => self.close(stream, CloseReason::MaxIdle),
             None => self.notify.notify_waiters(),
         }
     }
 
     /// Close a connection that is still counted as active.
-    fn close_active(&self, stream: TcpStream, reason: &AtomicU64) {
+    fn close_active(&self, stream: TcpStream, reason: CloseReason) {
         {
             let mut state = self.state.lock().unwrap();
             state.active = state.active.saturating_sub(1);
@@ -571,6 +617,13 @@ impl UserDatabasePool {
             let mut state = self.state.lock().unwrap();
             state.active = state.active.saturating_sub(1);
         }
+        debug!(
+            user = %self.key.user,
+            database = %self.key.database,
+            target = %self.key.target,
+            upstream = %self.upstream,
+            "pool: checkout dropped without releasing upstream connection"
+        );
         self.database.release();
         self.notify.notify_waiters();
     }
@@ -602,6 +655,14 @@ impl UserDatabasePool {
                     "pool: {error:#}; closing connection"
                 );
                 bump(&self.stats.closed_check_failed);
+                debug!(
+                    user = %self.key.user,
+                    database = %self.key.database,
+                    target = %self.key.target,
+                    upstream = %self.upstream,
+                    reason = CloseReason::CheckFailed.as_str(),
+                    "pool: closed upstream connection"
+                );
                 // `conn` has no stream any more; dropping it frees the slot.
                 drop(server);
                 false
@@ -631,6 +692,14 @@ impl ConnectSlot {
             state.login_failed_at = None;
         }
         bump(&pool.stats.connections_opened);
+        debug!(
+            user = %pool.key.user,
+            database = %pool.key.database,
+            target = %pool.key.target,
+            upstream = %pool.upstream,
+            source = "checkout",
+            "pool: opened upstream connection"
+        );
         pool.checked_out(stream, auth_flight, None, Settings::new())
     }
 
@@ -648,6 +717,14 @@ impl ConnectSlot {
             });
         }
         bump(&pool.stats.connections_opened);
+        debug!(
+            user = %pool.key.user,
+            database = %pool.key.database,
+            target = %pool.key.target,
+            upstream = %pool.upstream,
+            source = "min_pool_size",
+            "pool: opened upstream connection"
+        );
         pool.notify.notify_waiters();
     }
 
@@ -703,8 +780,14 @@ impl PooledServerConnection {
         if let Some(pool) = self.pool.take() {
             let auth_flight = std::mem::take(&mut self.auth_flight);
             let settings = std::mem::take(&mut self.settings);
-            pool.release(stream, auth_flight, self.state, settings, self.settings_unknown)
-                .await;
+            pool.release(
+                stream,
+                auth_flight,
+                self.state,
+                settings,
+                self.settings_unknown,
+            )
+            .await;
         }
     }
 
@@ -823,11 +906,13 @@ impl PoolManager {
             .lock()
             .await
             .values()
-            .filter(|p| p.key.database == database && p.key.target == UpstreamTarget::Replica(index))
+            .filter(|p| {
+                p.key.database == database && p.key.target == UpstreamTarget::Replica(index)
+            })
             .cloned()
             .collect();
         for pool in pools {
-            pool.close_all_idle(&pool.stats.closed_replica_down);
+            pool.close_all_idle(CloseReason::ReplicaDown);
         }
     }
 
@@ -839,7 +924,10 @@ impl PoolManager {
         Some(ProbeTarget {
             upstream: cluster.replicas.get(index)?.upstream_addr(),
             user: user.name.clone(),
-            database: cluster.dbname.clone().unwrap_or_else(|| database.to_string()),
+            database: cluster
+                .dbname
+                .clone()
+                .unwrap_or_else(|| database.to_string()),
             password: user.password.clone(),
         })
     }
@@ -1042,7 +1130,9 @@ impl PoolManager {
         for index in 0..count {
             let key = PoolKey::for_target(user, database, UpstreamTarget::Replica(index));
             let mut status = self.pool_for(key).await?.replica_status(index);
-            status.healthy = self.replica_health(database, index).is_none_or(|h| h.is_healthy());
+            status.healthy = self
+                .replica_health(database, index)
+                .is_none_or(|h| h.is_healthy());
             statuses.push(status);
         }
         {
@@ -1069,7 +1159,9 @@ impl PoolManager {
                 .cloned()
                 .collect()
         };
-        candidates.iter().any(|candidate| candidate.evict_one_idle())
+        candidates
+            .iter()
+            .any(|candidate| candidate.evict_one_idle())
     }
 
     /// Background upkeep: close idle connections past `server_idle_timeout` and top pools up
@@ -1091,8 +1183,7 @@ impl PoolManager {
             }
         }
 
-        let pools: Vec<Arc<UserDatabasePool>> =
-            self.pools.lock().await.values().cloned().collect();
+        let pools: Vec<Arc<UserDatabasePool>> = self.pools.lock().await.values().cloned().collect();
         for pool in pools {
             pool.prune_idle();
             pool.maintain_min_pool_size().await;

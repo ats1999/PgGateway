@@ -39,7 +39,10 @@ where
     }
 }
 
-async fn relay_frontend_to_backend<R, W>(reader: &mut R, writer: &mut W) -> Result<(), ProtocolError>
+async fn relay_frontend_to_backend<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), ProtocolError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -55,7 +58,10 @@ where
     Ok(())
 }
 
-async fn relay_backend_to_frontend<R, W>(reader: &mut R, writer: &mut W) -> Result<(), ProtocolError>
+async fn relay_backend_to_frontend<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<(), ProtocolError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,

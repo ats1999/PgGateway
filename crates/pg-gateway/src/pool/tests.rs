@@ -31,12 +31,18 @@ impl MockPg {
         let log = Arc::clone(&queries);
         tokio::spawn(async move {
             loop {
-                let Ok((socket, _)) = listener.accept().await else { return };
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
                 counter.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(serve_mock(socket, Arc::clone(&log)));
             }
         });
-        Self { addr, accepted, queries }
+        Self {
+            addr,
+            accepted,
+            queries,
+        }
     }
 
     fn port(&self) -> u16 {
@@ -60,7 +66,9 @@ fn backend(tag: u8, body: &[u8]) -> Vec<u8> {
 }
 
 async fn serve_mock(mut socket: TcpStream, log: Arc<std::sync::Mutex<Vec<String>>>) {
-    let Ok(StartupRequest::Startup(_)) = read_startup_request(&mut socket).await else { return };
+    let Ok(StartupRequest::Startup(_)) = read_startup_request(&mut socket).await else {
+        return;
+    };
     let mut hello = backend(b'R', &0i32.to_be_bytes());
     hello.extend(backend(b'Z', b"I"));
     if socket.write_all(&hello).await.is_err() {
@@ -73,7 +81,9 @@ async fn serve_mock(mut socket: TcpStream, log: Arc<std::sync::Mutex<Vec<String>
         if msg.tag() != b'Q' {
             continue;
         }
-        let sql = String::from_utf8_lossy(&msg.raw[5..]).trim_end_matches('\0').to_string();
+        let sql = String::from_utf8_lossy(&msg.raw[5..])
+            .trim_end_matches('\0')
+            .to_string();
         log.lock().unwrap().push(sql.clone());
         let sql = sql.to_lowercase();
         if sql.contains("hangup") {
@@ -161,7 +171,11 @@ fn db_connections(manager: &PoolManager) -> u32 {
 #[tokio::test]
 async fn full_pool_times_out_after_query_wait_timeout() {
     let mock = MockPg::start().await;
-    let manager = PoolManager::new(config(&mock, "pool_size = 1\nquery_wait_timeout_seconds = 1", ""));
+    let manager = PoolManager::new(config(
+        &mock,
+        "pool_size = 1\nquery_wait_timeout_seconds = 1",
+        "",
+    ));
     let _held = checkout_connected(&manager, &key("u")).await;
 
     let started = Instant::now();
@@ -194,7 +208,10 @@ async fn waiting_client_gets_the_released_connection() {
         .expect("waiter woke")
         .unwrap()
         .expect("checkout");
-    assert!(matches!(got, Checkout::Idle(_)), "reuses the released connection");
+    assert!(
+        matches!(got, Checkout::Idle(_)),
+        "reuses the released connection"
+    );
     assert_eq!(mock.accepted(), 1);
 }
 
@@ -264,7 +281,11 @@ async fn maintain_opens_min_pool_size_for_configured_users() {
     assert_eq!(pool.total_count(), 2);
     drop(held);
     manager.maintain().await;
-    assert_eq!(pool.total_count(), 2, "refilled after a connection was closed");
+    assert_eq!(
+        pool.total_count(),
+        2,
+        "refilled after a connection was closed"
+    );
 }
 
 #[tokio::test]
@@ -278,7 +299,10 @@ async fn failing_server_check_query_closes_and_reconnects() {
     release(checkout_connected(&manager, &key("u")).await).await;
 
     let next = manager.checkout(&key("u")).await.unwrap();
-    assert!(matches!(next, Checkout::Connect(_)), "bad idle connection must not be reused");
+    assert!(
+        matches!(next, Checkout::Connect(_)),
+        "bad idle connection must not be reused"
+    );
     let pool = manager.pool_for(key("u")).await.unwrap();
     assert_eq!(pool.stats().closed_check_failed.load(Ordering::Relaxed), 1);
 }
@@ -341,7 +365,10 @@ async fn release_inside_transaction_closes_connection() {
     let pool = manager.pool_for(key("u")).await.unwrap();
     assert_eq!(pool.idle_count(), 0);
     assert_eq!(db_connections(&manager), 0);
-    assert_eq!(pool.stats().closed_in_transaction.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        pool.stats().closed_in_transaction.load(Ordering::Relaxed),
+        1
+    );
 }
 
 #[tokio::test]
@@ -458,24 +485,34 @@ async fn connect_timeout_covers_login() {
 
 /// Mock upstream that requires a cleartext password and records each login's database and
 /// whether the password matched.
-async fn password_mock(password: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
+async fn password_mock(
+    password: &'static str,
+) -> (u16, Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let logins = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&logins);
     tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
             let seen = Arc::clone(&seen);
             tokio::spawn(async move {
-                let Ok(StartupRequest::Startup(raw)) = read_startup_request(&mut socket).await else {
+                let Ok(StartupRequest::Startup(raw)) = read_startup_request(&mut socket).await
+                else {
                     return;
                 };
                 let database = crate::startup_parse::parse_startup_params(&raw)
                     .remove("database")
                     .unwrap_or_default();
-                socket.write_all(&backend(b'R', &3i32.to_be_bytes())).await.unwrap();
-                let Ok(reply) = read_frontend(&mut socket).await else { return };
+                socket
+                    .write_all(&backend(b'R', &3i32.to_be_bytes()))
+                    .await
+                    .unwrap();
+                let Ok(reply) = read_frontend(&mut socket).await else {
+                    return;
+                };
                 let ok = &reply.raw[5..reply.raw.len() - 1] == password.as_bytes();
                 seen.lock().unwrap().push((database, ok));
                 let mut answer = if ok {
@@ -531,7 +568,10 @@ async fn min_pool_size_warms_up_with_userlist_password_and_dbname() {
     let (port, logins) = password_mock("s3cret").await;
     let manager = PoolManager::new(logical_db_config(port, "s3cret"));
 
-    let pool = manager.pool_for(PoolKey::new("svc", "logical")).await.unwrap();
+    let pool = manager
+        .pool_for(PoolKey::new("svc", "logical"))
+        .await
+        .unwrap();
     assert_eq!(pool.upstream_database(), "actual_db");
     assert_eq!(pool.password(), Some("s3cret"));
     pool.maintain_min_pool_size().await;
@@ -550,14 +590,24 @@ async fn warm_up_with_wrong_password_opens_nothing_and_backs_off() {
     let (port, logins) = password_mock("s3cret").await;
     let manager = PoolManager::new(logical_db_config(port, "wrong"));
 
-    let pool = manager.pool_for(PoolKey::new("svc", "logical")).await.unwrap();
+    let pool = manager
+        .pool_for(PoolKey::new("svc", "logical"))
+        .await
+        .unwrap();
     pool.maintain_min_pool_size().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     assert_eq!(pool.idle_count(), 0);
-    assert_eq!(pool.total_count(), 0, "failed logins must release their slots");
+    assert_eq!(
+        pool.total_count(),
+        0,
+        "failed logins must release their slots"
+    );
     let logins = logins.lock().unwrap().clone();
-    assert!(!logins.is_empty() && logins.iter().all(|(_, ok)| !ok), "{logins:?}");
+    assert!(
+        !logins.is_empty() && logins.iter().all(|(_, ok)| !ok),
+        "{logins:?}"
+    );
 }
 
 // ── dead connections and replica health ────────────────────────────────────────────────
@@ -569,7 +619,10 @@ async fn release_after_server_hangs_up(mut conn: PooledServerConnection) {
     stream.write_all(&backend(b'Q', b"hangup\0")).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while !crate::health::is_dead(&stream) {
-        assert!(Instant::now() < deadline, "mock never closed the connection");
+        assert!(
+            Instant::now() < deadline,
+            "mock never closed the connection"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     conn.release(stream).await;
@@ -585,7 +638,10 @@ async fn idle_connection_closed_by_the_server_is_not_handed_out() {
     assert_eq!(pool.idle_count(), 1, "still looks idle until checked");
 
     // The dead entry is discarded and a fresh connection is opened instead.
-    assert!(matches!(manager.checkout(&key("u")).await.unwrap(), Checkout::Connect(_)));
+    assert!(matches!(
+        manager.checkout(&key("u")).await.unwrap(),
+        Checkout::Connect(_)
+    ));
     assert_eq!(pool.stats().closed_dead.load(Ordering::Relaxed), 1);
     assert_eq!(pool.idle_count(), 0);
 }
@@ -639,14 +695,27 @@ async fn health_check_marks_an_unreachable_replica_down_and_routing_skips_it() {
     let manager = PoolManager::new(replica_config(&primary, closed_port));
     let health = Arc::clone(manager.replica_health("db", 0).unwrap());
     assert!(health.is_healthy(), "routable until a check says otherwise");
-    assert_eq!(manager.replica_candidates("u", "db").await.unwrap(), [UpstreamTarget::Replica(0)]);
+    assert_eq!(
+        manager.replica_candidates("u", "db").await.unwrap(),
+        [UpstreamTarget::Replica(0)]
+    );
 
     let tasks = manager.spawn_health_checks();
     wait_long_for(|| !health.is_healthy()).await;
     let snapshot = health.snapshot();
-    assert!(snapshot.checks >= 1 && snapshot.failures >= 1, "{snapshot:?}");
+    assert!(
+        snapshot.checks >= 1 && snapshot.failures >= 1,
+        "{snapshot:?}"
+    );
     assert!(snapshot.last_error.is_some());
-    assert!(manager.replica_candidates("u", "db").await.unwrap().is_empty(), "skipped");
+    assert!(
+        manager
+            .replica_candidates("u", "db")
+            .await
+            .unwrap()
+            .is_empty(),
+        "skipped"
+    );
     for task in tasks {
         task.abort();
     }
@@ -658,12 +727,17 @@ async fn health_check_brings_a_replica_back_up() {
     let replica = MockPg::start().await;
     let manager = PoolManager::new(replica_config(&primary, replica.port()));
     let health = Arc::clone(manager.replica_health("db", 0).unwrap());
-    manager.mark_replica_down("db", 0, "connection refused").await;
+    manager
+        .mark_replica_down("db", 0, "connection refused")
+        .await;
     assert!(!health.is_healthy());
 
     let tasks = manager.spawn_health_checks();
     wait_long_for(|| health.is_healthy()).await;
-    assert_eq!(manager.replica_candidates("u", "db").await.unwrap(), [UpstreamTarget::Replica(0)]);
+    assert_eq!(
+        manager.replica_candidates("u", "db").await.unwrap(),
+        [UpstreamTarget::Replica(0)]
+    );
     // One persistent probe connection, reused across checks.
     let checks = health.snapshot().checks;
     wait_long_for(|| health.snapshot().checks >= checks + 2).await;
@@ -690,16 +764,25 @@ async fn marking_a_replica_down_closes_its_idle_connections() {
     // Marking it down again changes nothing.
     manager.mark_replica_down("db", 0, "boom").await;
     assert_eq!(pool.stats().closed_replica_down.load(Ordering::Relaxed), 1);
-    assert_eq!(manager.replica_health("db", 0).unwrap().snapshot().failures, 2);
+    assert_eq!(
+        manager.replica_health("db", 0).unwrap().snapshot().failures,
+        2
+    );
 }
 
 // ── session settings ───────────────────────────────────────────────────────────────────
 
 fn settings(pairs: &[(&str, &str)]) -> crate::session_settings::Settings {
-    pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
-async fn release_with(mut conn: PooledServerConnection, carried: crate::session_settings::Settings) {
+async fn release_with(
+    mut conn: PooledServerConnection,
+    carried: crate::session_settings::Settings,
+) {
     conn.settings = carried;
     release(conn).await;
 }
@@ -716,7 +799,11 @@ async fn checkout_prefers_an_idle_connection_with_the_same_settings() {
     release_with(b, Default::default()).await;
 
     // Plain LIFO would hand out `b`; the settings match wins.
-    let Checkout::Idle(conn) = manager.checkout_matching(&key("u"), Some(&web)).await.unwrap() else {
+    let Checkout::Idle(conn) = manager
+        .checkout_matching(&key("u"), Some(&web))
+        .await
+        .unwrap()
+    else {
         panic!("expected an idle connection");
     };
     assert_eq!(conn.settings, web);
@@ -726,11 +813,19 @@ async fn checkout_prefers_an_idle_connection_with_the_same_settings() {
 
     // No match: the most recent connection, whatever it carries.
     let other = settings(&[("application_name", "'batch'")]);
-    let Checkout::Idle(conn) = manager.checkout_matching(&key("u"), Some(&other)).await.unwrap() else {
+    let Checkout::Idle(conn) = manager
+        .checkout_matching(&key("u"), Some(&other))
+        .await
+        .unwrap()
+    else {
         panic!("expected an idle connection");
     };
     assert!(conn.settings.is_empty());
-    assert_eq!(pool.stats().settings_matched.load(Ordering::Relaxed), 1, "not a match");
+    assert_eq!(
+        pool.stats().settings_matched.load(Ordering::Relaxed),
+        1,
+        "not a match"
+    );
 }
 
 #[tokio::test]

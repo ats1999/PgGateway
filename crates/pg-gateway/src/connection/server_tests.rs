@@ -67,8 +67,14 @@ async fn mock(ask: Ask) -> (String, JoinHandle<Seen>) {
             Ask::SaslOnly(mechanism) => {
                 let mut list = mechanism.as_bytes().to_vec();
                 list.extend_from_slice(b"\0\0");
-                socket.write_all(&auth_request(AUTH_SASL, &list)).await.unwrap();
-                return Seen { startup, accepted: false };
+                socket
+                    .write_all(&auth_request(AUTH_SASL, &list))
+                    .await
+                    .unwrap();
+                return Seen {
+                    startup,
+                    accepted: false,
+                };
             }
             Ask::Cleartext | Ask::Md5 => {
                 let request = match ask {
@@ -83,7 +89,12 @@ async fn mock(ask: Ask) -> (String, JoinHandle<Seen>) {
                         sent == expected_password(ask).as_slice()
                     }
                     // The gateway gave up (no password configured).
-                    Err(_) => return Seen { startup, accepted: false },
+                    Err(_) => {
+                        return Seen {
+                            startup,
+                            accepted: false,
+                        }
+                    }
                 }
             }
         };
@@ -120,7 +131,12 @@ fn flight_tags(flight: &[u8]) -> Vec<u8> {
     let mut idx = 0;
     while idx + 5 <= flight.len() {
         tags.push(flight[idx]);
-        let len = i32::from_be_bytes([flight[idx + 1], flight[idx + 2], flight[idx + 3], flight[idx + 4]]);
+        let len = i32::from_be_bytes([
+            flight[idx + 1],
+            flight[idx + 2],
+            flight[idx + 3],
+            flight[idx + 4],
+        ]);
         idx += 1 + len as usize;
     }
     tags
@@ -137,7 +153,9 @@ async fn trust_login_needs_no_password() {
 #[tokio::test]
 async fn cleartext_login_sends_userlist_password() {
     let (addr, upstream) = mock(Ask::Cleartext).await;
-    login_to(&addr, Some(PASSWORD)).await.expect("cleartext login");
+    login_to(&addr, Some(PASSWORD))
+        .await
+        .expect("cleartext login");
     assert!(upstream.await.unwrap().accepted);
 }
 
@@ -162,14 +180,19 @@ async fn login_sends_actual_database_name() {
     let (addr, upstream) = mock(Ask::Trust).await;
     login_to(&addr, None).await.expect("login");
     let seen = upstream.await.unwrap();
-    assert_eq!(seen.startup.get("database").map(String::as_str), Some("actual_db"));
+    assert_eq!(
+        seen.startup.get("database").map(String::as_str),
+        Some("actual_db")
+    );
     assert_eq!(seen.startup.get("user").map(String::as_str), Some(USER));
 }
 
 #[tokio::test]
 async fn password_request_without_userlist_password_fails_with_hint() {
     let (addr, upstream) = mock(Ask::Md5).await;
-    let error = login_to(&addr, None).await.expect_err("must fail without a password");
+    let error = login_to(&addr, None)
+        .await
+        .expect_err("must fail without a password");
     assert!(error.to_string().contains("set `password`"), "{error:#}");
     assert!(!upstream.await.unwrap().accepted);
 }
@@ -177,7 +200,9 @@ async fn password_request_without_userlist_password_fails_with_hint() {
 #[tokio::test]
 async fn wrong_password_is_rejected() {
     let (addr, upstream) = mock(Ask::Md5).await;
-    let error = login_to(&addr, Some("wrong")).await.expect_err("wrong password");
+    let error = login_to(&addr, Some("wrong"))
+        .await
+        .expect_err("wrong password");
     assert!(error.to_string().contains("rejected"), "{error:#}");
     assert!(!upstream.await.unwrap().accepted);
 }
@@ -185,6 +210,11 @@ async fn wrong_password_is_rejected() {
 #[tokio::test]
 async fn sasl_without_scram_sha_256_is_refused() {
     let (addr, _upstream) = mock(Ask::SaslOnly("SCRAM-SHA-256-PLUS")).await;
-    let error = login_to(&addr, Some(PASSWORD)).await.expect_err("no usable mechanism");
-    assert!(error.to_string().contains("no supported SASL mechanism"), "{error:#}");
+    let error = login_to(&addr, Some(PASSWORD))
+        .await
+        .expect_err("no usable mechanism");
+    assert!(
+        error.to_string().contains("no supported SASL mechanism"),
+        "{error:#}"
+    );
 }

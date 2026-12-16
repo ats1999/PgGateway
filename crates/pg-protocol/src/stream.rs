@@ -24,7 +24,14 @@ where
     }
 
     pub fn split(self) -> (ClientReader<R>, ClientWriter<W>) {
-        (ClientReader { reader: self.reader }, ClientWriter { writer: self.writer })
+        (
+            ClientReader {
+                reader: self.reader,
+            },
+            ClientWriter {
+                writer: self.writer,
+            },
+        )
     }
 
     pub async fn read_startup(&mut self) -> Result<StartupRequest, ProtocolError> {
@@ -84,15 +91,19 @@ where
     }
 
     pub fn split(self) -> (ServerReader<R>, ServerWriter<W>) {
-        (ServerReader { reader: self.reader }, ServerWriter { writer: self.writer })
+        (
+            ServerReader {
+                reader: self.reader,
+            },
+            ServerWriter {
+                writer: self.writer,
+            },
+        )
     }
 
     pub async fn write_startup(&mut self, raw: &[u8]) -> Result<(), ProtocolError> {
         use tokio::io::AsyncWriteExt;
-        self.writer
-            .write_all(raw)
-            .await
-            .map_err(ProtocolError::Io)
+        self.writer.write_all(raw).await.map_err(ProtocolError::Io)
     }
 
     pub async fn write_frontend(&mut self, message: &FrontendMessage) -> Result<(), ProtocolError> {

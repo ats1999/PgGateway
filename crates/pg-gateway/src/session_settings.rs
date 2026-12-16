@@ -95,16 +95,21 @@ pub fn classify_sql(sql: &str) -> StateEffect {
         .split(|t| *t == Token::Semicolon)
         .filter(|s| !s.is_empty())
         .collect();
-    let starts_with_state_change = |statement: &[Token]| {
-        matches!(statement.first(), Some(Token::Word(w)) if STATE_STARTERS.contains(&w.as_str()))
-    };
+    let starts_with_state_change = |statement: &[Token]| matches!(statement.first(), Some(Token::Word(w)) if STATE_STARTERS.contains(&w.as_str()));
     let calls_set_config = words.windows(2).any(|pair| {
         matches!(pair, [name, Token::OpenParen] if name.function_name() == Some("set_config"))
     });
 
-    let changing: Vec<&&[Token]> = statements.iter().filter(|s| starts_with_state_change(s)).collect();
+    let changing: Vec<&&[Token]> = statements
+        .iter()
+        .filter(|s| starts_with_state_change(s))
+        .collect();
     if changing.is_empty() {
-        return if calls_set_config { StateEffect::Untracked } else { StateEffect::None };
+        return if calls_set_config {
+            StateEffect::Untracked
+        } else {
+            StateEffect::None
+        };
     }
     if statements.len() != 1 || calls_set_config {
         return StateEffect::Untracked;
@@ -198,7 +203,9 @@ impl<'a> Lexer<'a> {
                 self.at += 1;
             }
             if self.sql[self.at..].starts_with("--") {
-                self.at = self.sql[self.at..].find('\n').map_or(bytes.len(), |n| self.at + n);
+                self.at = self.sql[self.at..]
+                    .find('\n')
+                    .map_or(bytes.len(), |n| self.at + n);
             } else if self.sql[self.at..].starts_with("/*") {
                 match self.sql[self.at..].find("*/") {
                     Some(n) => self.at += n + 2,
@@ -254,14 +261,19 @@ impl<'a> Lexer<'a> {
     /// The rest of the statement without trailing semicolons or whitespace (non-empty).
     fn rest(&mut self) -> Option<String> {
         self.skip_space();
-        let value = self.sql[self.at..].trim_end().trim_end_matches(';').trim_end();
+        let value = self.sql[self.at..]
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end();
         self.at = self.sql.len();
         (!value.is_empty()).then(|| value.to_string())
     }
 
     fn at_end(&mut self) -> bool {
         self.skip_space();
-        self.sql[self.at..].trim_start_matches(|c: char| c == ';' || c.is_whitespace()).is_empty()
+        self.sql[self.at..]
+            .trim_start_matches(|c: char| c == ';' || c.is_whitespace())
+            .is_empty()
     }
 }
 
@@ -281,7 +293,10 @@ pub struct SettingsTracker {
 
 impl SettingsTracker {
     pub fn new(enabled: bool) -> Self {
-        Self { enabled, ..Self::default() }
+        Self {
+            enabled,
+            ..Self::default()
+        }
     }
 
     /// A new leg on a (possibly different) server connection starts.
@@ -291,7 +306,12 @@ impl SettingsTracker {
 
     /// The client sent `frame` to the server connection. `in_transaction`: the connection is
     /// inside a transaction block.
-    pub fn on_client_message(&mut self, frame: &[u8], in_transaction: bool, conn_unknown: &mut bool) {
+    pub fn on_client_message(
+        &mut self,
+        frame: &[u8],
+        in_transaction: bool,
+        conn_unknown: &mut bool,
+    ) {
         if !self.enabled {
             return;
         }
@@ -353,9 +373,12 @@ pub fn transition_sql(from: &Settings, to: &Settings) -> Option<String> {
 
 /// Parameter names are stored lowercased; quote anything that isn't a plain (dotted) word.
 fn quote_name(name: &str) -> String {
-    let plain = name
-        .split('.')
-        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'));
+    let plain = name.split('.').all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    });
     if plain {
         name.to_string()
     } else {
@@ -377,16 +400,43 @@ mod tests {
 
     #[test]
     fn tracked_set_forms() {
-        assert_eq!(classify_sql("SET application_name = 'web'"), set("application_name", "'web'"));
-        assert_eq!(classify_sql("set Application_Name to 'web';"), set("application_name", "'web'"));
-        assert_eq!(classify_sql("SET SESSION statement_timeout = 5000"), set("statement_timeout", "5000"));
-        assert_eq!(classify_sql("SET search_path TO app, public"), set("search_path", "app, public"));
-        assert_eq!(classify_sql("  /* c */ SET work_mem='64MB'  ;  "), set("work_mem", "'64MB'"));
+        assert_eq!(
+            classify_sql("SET application_name = 'web'"),
+            set("application_name", "'web'")
+        );
+        assert_eq!(
+            classify_sql("set Application_Name to 'web';"),
+            set("application_name", "'web'")
+        );
+        assert_eq!(
+            classify_sql("SET SESSION statement_timeout = 5000"),
+            set("statement_timeout", "5000")
+        );
+        assert_eq!(
+            classify_sql("SET search_path TO app, public"),
+            set("search_path", "app, public")
+        );
+        assert_eq!(
+            classify_sql("  /* c */ SET work_mem='64MB'  ;  "),
+            set("work_mem", "'64MB'")
+        );
         assert_eq!(classify_sql("SET myext.flag = on"), set("myext.flag", "on"));
-        assert_eq!(classify_sql("SET \"MyExt.Flag\" = on"), set("MyExt.Flag", "on"));
-        assert_eq!(classify_sql("SET TIME ZONE 'UTC'"), set("timezone", "'UTC'"));
-        assert_eq!(classify_sql("SET NAMES 'UTF8'"), set("client_encoding", "'UTF8'"));
-        assert_eq!(classify_sql("SET SCHEMA 'app'"), set("search_path", "'app'"));
+        assert_eq!(
+            classify_sql("SET \"MyExt.Flag\" = on"),
+            set("MyExt.Flag", "on")
+        );
+        assert_eq!(
+            classify_sql("SET TIME ZONE 'UTC'"),
+            set("timezone", "'UTC'")
+        );
+        assert_eq!(
+            classify_sql("SET NAMES 'UTF8'"),
+            set("client_encoding", "'UTF8'")
+        );
+        assert_eq!(
+            classify_sql("SET SCHEMA 'app'"),
+            set("search_path", "'app'")
+        );
     }
 
     #[test]
@@ -395,8 +445,14 @@ mod tests {
         assert_eq!(classify_sql("SET work_mem = default"), reset("work_mem"));
         assert_eq!(classify_sql("RESET work_mem"), reset("work_mem"));
         assert_eq!(classify_sql("SET TIME ZONE DEFAULT"), reset("timezone"));
-        assert_eq!(classify_sql("RESET ALL"), StateEffect::Tracked(SettingChange::ResetAll));
-        assert_eq!(classify_sql("DISCARD ALL;"), StateEffect::Tracked(SettingChange::ResetAll));
+        assert_eq!(
+            classify_sql("RESET ALL"),
+            StateEffect::Tracked(SettingChange::ResetAll)
+        );
+        assert_eq!(
+            classify_sql("DISCARD ALL;"),
+            StateEffect::Tracked(SettingChange::ResetAll)
+        );
     }
 
     #[test]
@@ -460,7 +516,10 @@ mod tests {
     }
 
     fn settings(pairs: &[(&str, &str)]) -> Settings {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     #[test]
@@ -552,6 +611,9 @@ mod tests {
             Some("RESET work_mem; SET application_name = 'b'; SET statement_timeout = 5")
         );
         let quoted = settings(&[("MyExt.Flag", "on")]);
-        assert_eq!(transition_sql(&none, &quoted).as_deref(), Some("SET \"MyExt.Flag\" = on"));
+        assert_eq!(
+            transition_sql(&none, &quoted).as_deref(),
+            Some("SET \"MyExt.Flag\" = on")
+        );
     }
 }

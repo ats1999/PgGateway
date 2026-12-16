@@ -47,9 +47,7 @@ async fn admin_show_pools_after_proxy_traffic() {
         return;
     }
     let target = attach_gateway("transaction").expect("gateway");
-    let (proxy, proxy_conn) = connect_proxy(&target.proxy_dsn())
-        .await
-        .expect("proxy");
+    let (proxy, proxy_conn) = connect_proxy(&target.proxy_dsn()).await.expect("proxy");
     integration::simple_query_one_i32(&proxy, "SELECT 1")
         .await
         .expect("warm pool");
@@ -65,7 +63,11 @@ async fn admin_show_pools_after_proxy_traffic() {
         .iter()
         .filter(|row| row[0].as_deref() == Some("pg-gateway"))
         .collect();
-    assert_eq!(pg_gateway.len(), 1, "expected one pg-gateway pool row: {rows:?}");
+    assert_eq!(
+        pg_gateway.len(),
+        1,
+        "expected one pg-gateway pool row: {rows:?}"
+    );
     let row = pg_gateway[0];
     assert_eq!(row[1].as_deref(), Some("postgres"));
     assert_eq!(row[2].as_deref(), Some("transaction"));

@@ -65,10 +65,13 @@ impl ServerConnection {
 
     /// `server_check_query`: is this idle connection still alive?
     pub async fn check(&mut self, check_sql: &str, limit: Duration) -> anyhow::Result<()> {
-        timeout(limit, run_simple_query(&mut self.stream, check_sql.as_bytes()))
-            .await
-            .context("server_check_query timed out")?
-            .map_err(|e| anyhow::anyhow!("server_check_query failed: {e:?}"))
+        timeout(
+            limit,
+            run_simple_query(&mut self.stream, check_sql.as_bytes()),
+        )
+        .await
+        .context("server_check_query timed out")?
+        .map_err(|e| anyhow::anyhow!("server_check_query failed: {e:?}"))
     }
 }
 
@@ -105,7 +108,10 @@ async fn login(
                 }
                 let reply = auth_reply(code, &msg.raw[9..], user, database, password, &mut scram)?;
                 if let Some(reply) = reply {
-                    stream.write_all(&reply).await.context("send upstream auth reply")?;
+                    stream
+                        .write_all(&reply)
+                        .await
+                        .context("send upstream auth reply")?;
                 }
             }
             _ => auth_flight.extend_from_slice(&msg.raw),
@@ -152,13 +158,16 @@ fn auth_reply(
                 offers_scram,
                 "upstream offered no supported SASL mechanism for {user}/{database}"
             );
-            let session = ScramSha256::new(need_password()?.as_bytes(), ChannelBinding::unsupported());
+            let session =
+                ScramSha256::new(need_password()?.as_bytes(), ChannelBinding::unsupported());
             frontend::sasl_initial_response(SCRAM_SHA_256, session.message(), &mut out)?;
             *scram = Some(session);
         }
         Some(AUTH_SASL_CONTINUE) => {
             let session = scram.as_mut().context("SASL continue before SASL start")?;
-            session.update(payload).context("SCRAM server-first message")?;
+            session
+                .update(payload)
+                .context("SCRAM server-first message")?;
             frontend::sasl_response(session.message(), &mut out)?;
         }
         Some(AUTH_SASL_FINAL) => {

@@ -178,7 +178,14 @@ mod tests {
             .try_register(peer(), "u".into(), "a".into(), None)
             .unwrap();
         guard.set_state(ClientState::Active);
-        let state = registry.sessions.lock().unwrap().values().next().unwrap().state;
+        let state = registry
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .state;
         assert_eq!(state, ClientState::Active);
         drop(guard);
         assert_eq!(registry.count_for_database("a"), 0);

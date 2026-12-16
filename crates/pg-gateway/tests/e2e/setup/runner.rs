@@ -30,12 +30,14 @@ where
     let postgres = super::postgres::TestPostgres::start(test_id.clone()).await?;
     let mut replica_instances = Vec::with_capacity(replicas);
     for index in 0..replicas {
-        replica_instances.push(super::postgres::TestPostgres::start_replica(test_id.clone(), index).await?);
+        replica_instances
+            .push(super::postgres::TestPostgres::start_replica(test_id.clone(), index).await?);
     }
     let gateway =
         super::gateway::TestGateway::start_single_primary(&postgres, test_id, config).await?;
 
-    let context = Arc::new(TestContext::start(test_name, postgres, replica_instances, gateway).await?);
+    let context =
+        Arc::new(TestContext::start(test_name, postgres, replica_instances, gateway).await?);
 
     let result = test(Arc::clone(&context)).await;
 

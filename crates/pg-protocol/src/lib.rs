@@ -13,6 +13,6 @@ pub use frame::{
 pub use relay::{relay_session, RelayOutcome};
 pub use startup::{
     read_startup_request, write_gssenc_response, write_ssl_response, StartupRequest,
-    SSL_REQUEST_CODE, GSSENC_REQUEST_CODE,
+    GSSENC_REQUEST_CODE, SSL_REQUEST_CODE,
 };
-pub use stream::{BackendStream, FrontendStream, ServerSide, ClientSide};
+pub use stream::{BackendStream, ClientSide, FrontendStream, ServerSide};

@@ -42,9 +42,18 @@ fn parses_simple_and_extended_statements() {
     assert_eq!(
         parse(log),
         vec![
-            LoggedStatement { pid: 57, sql: "SELECT 1".into() },
-            LoggedStatement { pid: 58, sql: "SELECT pg_backend_pid()".into() },
-            LoggedStatement { pid: 58, sql: "SELECT 2".into() },
+            LoggedStatement {
+                pid: 57,
+                sql: "SELECT 1".into()
+            },
+            LoggedStatement {
+                pid: 58,
+                sql: "SELECT pg_backend_pid()".into()
+            },
+            LoggedStatement {
+                pid: 58,
+                sql: "SELECT 2".into()
+            },
         ]
     );
 }

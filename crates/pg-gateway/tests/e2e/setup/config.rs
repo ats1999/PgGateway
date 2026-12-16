@@ -44,7 +44,11 @@ pub fn with_settings(config: &str, path: &[&str], overrides: &[(&str, Value)]) -
 
 /// Set keys in `databases.pg_gateway_test.pool_config` of the fixture.
 pub fn with_pool_config(config: &str, overrides: &[(&str, Value)]) -> Result<String> {
-    with_settings(config, &["databases", "pg_gateway_test", "pool_config"], overrides)
+    with_settings(
+        config,
+        &["databases", "pg_gateway_test", "pool_config"],
+        overrides,
+    )
 }
 
 /// Set keys in `pool_defaults` (the only layer known before startup, e.g. for

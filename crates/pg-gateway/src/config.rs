@@ -130,7 +130,10 @@ impl DatabaseCluster {
         if self.userlist.is_empty() {
             vec![None]
         } else {
-            self.userlist.iter().map(|u| Some(u.name.as_str())).collect()
+            self.userlist
+                .iter()
+                .map(|u| Some(u.name.as_str()))
+                .collect()
         }
     }
 }
@@ -273,7 +276,10 @@ impl GatewayConfig {
     /// logical name); the same on the primary and every replica.
     pub fn upstream_dbname(&self, database: &str) -> anyhow::Result<String> {
         let cluster = self.cluster(database)?;
-        Ok(cluster.dbname.clone().unwrap_or_else(|| database.to_string()))
+        Ok(cluster
+            .dbname
+            .clone()
+            .unwrap_or_else(|| database.to_string()))
     }
 
     /// Userlist password for `user` on logical database `database`, used for gateway-initiated

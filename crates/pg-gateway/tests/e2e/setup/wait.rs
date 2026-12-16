@@ -52,7 +52,12 @@ pub async fn wait_for_user_pool(
     what: &str,
     want: impl Fn(&PoolState) -> bool,
 ) -> Result<PoolState> {
-    wait_until(what, || admin::pool_state_for(&context.gateway, Some(user)), want).await
+    wait_until(
+        what,
+        || admin::pool_state_for(&context.gateway, Some(user)),
+        want,
+    )
+    .await
 }
 
 /// Poll Postgres' statement log until `sql` has been logged, then return the whole log.

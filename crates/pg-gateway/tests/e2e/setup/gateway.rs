@@ -1,6 +1,8 @@
 use anyhow::Result;
 use testcontainers_modules::testcontainers::{
-    core::{IntoContainerPort, WaitFor}, runners::AsyncRunner, ContainerAsync, GenericImage, ImageExt,
+    core::{IntoContainerPort, WaitFor},
+    runners::AsyncRunner,
+    ContainerAsync, GenericImage, ImageExt,
 };
 
 use super::postgres::TestPostgres;
@@ -24,8 +26,7 @@ impl TestGateway {
     ) -> Result<Self> {
         // Gateway and Postgres share `postgres.network`. Upstream uses Docker DNS on the
         // internal port (5432), not host.docker.internal (breaks on Linux CI).
-        let config =
-            super::config::update_config(config, &postgres.upstream_host, 5432)?;
+        let config = super::config::update_config(config, &postgres.upstream_host, 5432)?;
 
         Self::start(config, postgres.network.clone(), test_id).await
     }
@@ -109,17 +110,20 @@ async fn wait_until_answering(host: &str, port: u16) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let ssl_request = [0u8, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
     // Safety net only: polling returns as soon as it's ready. Container start-up (initdb,
-        // restart) can be slow on a loaded runner, and newer Postgres versions do more at init.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // restart) can be slow on a loaded runner, and newer Postgres versions do more at init.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let answered = async {
             let mut stream = tokio::net::TcpStream::connect((host, port)).await.ok()?;
             stream.write_all(&ssl_request).await.ok()?;
             let mut reply = [0u8; 1];
-            tokio::time::timeout(std::time::Duration::from_secs(1), stream.read_exact(&mut reply))
-                .await
-                .ok()?
-                .ok()?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                stream.read_exact(&mut reply),
+            )
+            .await
+            .ok()?
+            .ok()?;
             (reply[0] == b'N').then_some(())
         }
         .await;

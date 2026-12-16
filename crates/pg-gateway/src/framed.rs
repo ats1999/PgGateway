@@ -98,11 +98,8 @@ mod tests {
 
         let mut reader = FrameReader::new();
         // Cancel the read after it has consumed the first bytes.
-        let cancelled = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            reader.next(&mut rx),
-        )
-        .await;
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), reader.next(&mut rx)).await;
         assert!(cancelled.is_err());
 
         tx.write_all(&full[4..]).await.unwrap();
@@ -113,7 +110,9 @@ mod tests {
     #[tokio::test]
     async fn eof_mid_message_is_an_error() {
         let (mut tx, mut rx) = tokio::io::duplex(64);
-        tx.write_all(&message(b'Q', b"SELECT 1\0")[..6]).await.unwrap();
+        tx.write_all(&message(b'Q', b"SELECT 1\0")[..6])
+            .await
+            .unwrap();
         drop(tx);
         let mut reader = FrameReader::new();
         assert!(matches!(

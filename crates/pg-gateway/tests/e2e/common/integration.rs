@@ -198,10 +198,7 @@ pub async fn admin_scalar_i64(target: &IntegrationTarget, sql: &str) -> anyhow::
     Ok(cell.parse()?)
 }
 
-pub async fn admin_query_rows(
-    dsn: &str,
-    sql: &str,
-) -> anyhow::Result<Vec<Vec<Option<String>>>> {
+pub async fn admin_query_rows(dsn: &str, sql: &str) -> anyhow::Result<Vec<Vec<Option<String>>>> {
     let (client, _connection_task) = connect_proxy(dsn).await?;
     simple_query_rows(&client, sql).await
 }

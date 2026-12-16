@@ -39,7 +39,11 @@ const DEFAULT_SERVER_CHECK_DELAY: Duration = Duration::from_secs(30);
 #[serde(deny_unknown_fields)]
 pub struct PoolSettings {
     /// Per-pool max upstream connections (`user` × `database` × upstream). Alias: `max_connections`.
-    #[serde(default, alias = "max_connections", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "max_connections",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pool_size: Option<u32>,
     /// Keep at least this many upstream connections open per pool (opened in the background).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,7 +91,11 @@ pub struct PoolSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_connect_timeout_seconds: Option<u64>,
     /// After a failed upstream connect/login, wait this long before trying that pool again.
-    #[serde(default, alias = "server_login_retry", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "server_login_retry",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub server_login_retry_seconds: Option<u64>,
     /// Max time for a client to finish startup + authentication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,7 +395,11 @@ pub fn validate_pool_settings(
             anyhow::bail!("`{label}`: max_idle ({max_idle}) cannot exceed pool_size ({max})");
         }
     }
-    validate_rate(&format!("`{label}`"), pool.query_rate_limit, pool.query_rate_burst)?;
+    validate_rate(
+        &format!("`{label}`"),
+        pool.query_rate_limit,
+        pool.query_rate_burst,
+    )?;
     if matches!(layer, ConfigLayer::Primary | ConfigLayer::Replica(_)) {
         for (name, _) in pool.set_fields() {
             if CLIENT_SCOPED_SETTINGS.contains(&name) {
@@ -439,8 +451,14 @@ mod tests {
         assert_eq!(merged.server_idle_timeout_seconds, Some(600));
         assert_eq!(merged.query_wait_timeout_seconds, Some(5));
         assert_eq!(sources["pool_size"].source, ConfigLayer::Replica(1));
-        assert_eq!(sources["server_idle_timeout_seconds"].source, ConfigLayer::Global);
-        assert_eq!(sources["query_wait_timeout_seconds"].source, ConfigLayer::User);
+        assert_eq!(
+            sources["server_idle_timeout_seconds"].source,
+            ConfigLayer::Global
+        );
+        assert_eq!(
+            sources["query_wait_timeout_seconds"].source,
+            ConfigLayer::User
+        );
         assert_eq!(sources["min_pool_size"].source, ConfigLayer::Builtin);
         assert_eq!(sources["min_pool_size"].value, "0");
     }
@@ -454,12 +472,14 @@ mod tests {
 
     #[test]
     fn zero_disables_timeouts_and_unset_means_disabled() {
-        let resolved = settings(
-            "query_wait_timeout_seconds = 0\nidle_transaction_timeout_seconds = 3",
-        )
-        .resolve();
+        let resolved =
+            settings("query_wait_timeout_seconds = 0\nidle_transaction_timeout_seconds = 3")
+                .resolve();
         assert_eq!(resolved.query_wait_timeout, None);
-        assert_eq!(resolved.idle_transaction_timeout, Some(Duration::from_secs(3)));
+        assert_eq!(
+            resolved.idle_transaction_timeout,
+            Some(Duration::from_secs(3))
+        );
         assert_eq!(resolved.transaction_timeout, None);
         assert_eq!(resolved.server_check_delay, Duration::from_secs(30));
     }
@@ -502,7 +522,11 @@ mod tests {
         let pool = settings("max_db_connections = 10");
         assert!(validate_pool_settings("db", ConfigLayer::Database, &pool).is_ok());
         assert!(validate_pool_settings("g", ConfigLayer::Global, &pool).is_ok());
-        for layer in [ConfigLayer::Primary, ConfigLayer::Replica(0), ConfigLayer::User] {
+        for layer in [
+            ConfigLayer::Primary,
+            ConfigLayer::Replica(0),
+            ConfigLayer::User,
+        ] {
             let err = validate_pool_settings("x", layer, &pool).unwrap_err();
             assert!(err.to_string().contains("database-wide"), "{err}");
         }
@@ -512,20 +536,32 @@ mod tests {
     fn query_rate_settings_resolve_and_validate() {
         assert_eq!(settings("").resolve().query_rate, None);
         assert_eq!(settings("query_rate_limit = 0").resolve().query_rate, None);
-        assert_eq!(settings("query_rate_limit = 20").resolve().query_rate, Some((20.0, 20)));
         assert_eq!(
-            settings("query_rate_limit = 0.5\nquery_rate_burst = 3").resolve().query_rate,
+            settings("query_rate_limit = 20").resolve().query_rate,
+            Some((20.0, 20))
+        );
+        assert_eq!(
+            settings("query_rate_limit = 0.5\nquery_rate_burst = 3")
+                .resolve()
+                .query_rate,
             Some((0.5, 3))
         );
         let bad = settings("query_rate_limit = -2");
         assert!(validate_pool_settings("db", ConfigLayer::Database, &bad).is_err());
         let ok = settings("query_rate_limit = 5\nquery_rate_burst = 10");
-        for layer in [ConfigLayer::Global, ConfigLayer::Database, ConfigLayer::User] {
+        for layer in [
+            ConfigLayer::Global,
+            ConfigLayer::Database,
+            ConfigLayer::User,
+        ] {
             assert!(validate_pool_settings("x", layer, &ok).is_ok(), "{layer}");
         }
         for layer in [ConfigLayer::Primary, ConfigLayer::Replica(0)] {
             let err = validate_pool_settings("x", layer, &ok).unwrap_err();
-            assert!(err.to_string().contains("can't be set on one instance"), "{err}");
+            assert!(
+                err.to_string().contains("can't be set on one instance"),
+                "{err}"
+            );
         }
     }
 

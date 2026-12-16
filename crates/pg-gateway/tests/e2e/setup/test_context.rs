@@ -34,7 +34,9 @@ impl TestContext {
 
         self.postgres.dump_logs(&directory, "postgres").await?;
         for (index, replica) in self.replicas.iter().enumerate() {
-            replica.dump_logs(&directory, &format!("replica{index}")).await?;
+            replica
+                .dump_logs(&directory, &format!("replica{index}"))
+                .await?;
         }
 
         self.gateway.dump_logs(&directory).await?;

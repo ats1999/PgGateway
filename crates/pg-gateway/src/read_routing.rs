@@ -163,8 +163,14 @@ pub fn classify(sql: &str) -> Route {
     let words = &tokens.tokens;
 
     // Exactly one statement (trailing semicolons are fine).
-    let statement_end = words.iter().position(|t| *t == Token::Semicolon).unwrap_or(words.len());
-    if words[statement_end..].iter().any(|t| *t != Token::Semicolon) {
+    let statement_end = words
+        .iter()
+        .position(|t| *t == Token::Semicolon)
+        .unwrap_or(words.len());
+    if words[statement_end..]
+        .iter()
+        .any(|t| *t != Token::Semicolon)
+    {
         return Route::Primary;
     }
     let statement = &words[..statement_end];
@@ -189,7 +195,9 @@ pub fn classify(sql: &str) -> Route {
     }
     // Function calls, by bare or quoted name (`"nextval"('s')` calls nextval too).
     for (i, token) in statement.iter().enumerate() {
-        if statement.get(i + 1) == Some(&Token::OpenParen) && token.function_name().is_some_and(is_primary_function) {
+        if statement.get(i + 1) == Some(&Token::OpenParen)
+            && token.function_name().is_some_and(is_primary_function)
+        {
             return Route::Primary;
         }
     }
@@ -199,14 +207,16 @@ pub fn classify(sql: &str) -> Route {
 fn is_primary_function(name: &str) -> bool {
     // Schema-qualified calls (`pg_catalog.nextval`) arrive as separate words; the last part is
     // the one followed by `(`.
-    PRIMARY_FUNCTIONS.iter().any(|pattern| match pattern.split_once('*') {
-        Some((prefix, suffix)) => {
-            name.len() >= prefix.len() + suffix.len()
-                && name.starts_with(prefix)
-                && name.ends_with(suffix)
-        }
-        None => name == *pattern,
-    })
+    PRIMARY_FUNCTIONS
+        .iter()
+        .any(|pattern| match pattern.split_once('*') {
+            Some((prefix, suffix)) => {
+                name.len() >= prefix.len() + suffix.len()
+                    && name.starts_with(prefix)
+                    && name.ends_with(suffix)
+            }
+            None => name == *pattern,
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,7 +302,9 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
             b'"' => {
                 let start = i;
                 i = skip_quoted(bytes, i, b'"', false)?;
-                tokens.push(Token::QuotedIdent(sql[start + 1..i - 1].replace("\"\"", "\"")));
+                tokens.push(Token::QuotedIdent(
+                    sql[start + 1..i - 1].replace("\"\"", "\""),
+                ));
             }
             b'$' => {
                 // Dollar quote `$tag$…$tag$`, or a parameter `$1`.
@@ -301,7 +313,10 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
                     .position(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
                     .map(|n| i + 1 + n);
                 match tag_end {
-                    Some(end) if bytes[end] == b'$' && !bytes[i + 1..end].first().is_some_and(u8::is_ascii_digit) => {
+                    Some(end)
+                        if bytes[end] == b'$'
+                            && !bytes[i + 1..end].first().is_some_and(u8::is_ascii_digit) =>
+                    {
                         let tag = &sql[i..=end];
                         let body_start = end + 1;
                         let close = sql[body_start..].find(tag)?;
@@ -327,7 +342,9 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
             _ if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
                 let start = i;
                 while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$') || bytes[i] >= 0x80)
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'$')
+                        || bytes[i] >= 0x80)
                 {
                     i += 1;
                 }
@@ -346,7 +363,11 @@ pub(crate) fn tokenize(sql: &str) -> Option<Tokens> {
             }
         }
     }
-    Some(Tokens { tokens, hinted_primary, comments })
+    Some(Tokens {
+        tokens,
+        hinted_primary,
+        comments,
+    })
 }
 
 /// Index just past the literal/identifier quoted with `quote` that starts at `start`.
@@ -388,10 +409,15 @@ pub struct ReplicaStatus {
 /// (reuse instead of opening one), then config order. Unhealthy replicas and replicas in login
 /// backoff are left out.
 pub fn replica_order(replicas: &[ReplicaStatus]) -> Vec<UpstreamTarget> {
-    let mut candidates: Vec<&ReplicaStatus> =
-        replicas.iter().filter(|r| r.healthy && !r.in_backoff).collect();
+    let mut candidates: Vec<&ReplicaStatus> = replicas
+        .iter()
+        .filter(|r| r.healthy && !r.in_backoff)
+        .collect();
     candidates.sort_by_key(|r| (r.active, !r.has_idle, r.index));
-    candidates.into_iter().map(|r| UpstreamTarget::Replica(r.index)).collect()
+    candidates
+        .into_iter()
+        .map(|r| UpstreamTarget::Replica(r.index))
+        .collect()
 }
 
 #[cfg(test)]
@@ -416,11 +442,29 @@ mod tests {
     }
 
     fn parse(name: &str, sql: &str) -> Vec<u8> {
-        message(b'P', &[name.as_bytes(), b"\0", sql.as_bytes(), b"\0", &0_i16.to_be_bytes()])
+        message(
+            b'P',
+            &[
+                name.as_bytes(),
+                b"\0",
+                sql.as_bytes(),
+                b"\0",
+                &0_i16.to_be_bytes(),
+            ],
+        )
     }
 
     fn bind(portal: &str, statement: &str) -> Vec<u8> {
-        message(b'B', &[portal.as_bytes(), b"\0", statement.as_bytes(), b"\0", &[0; 6]])
+        message(
+            b'B',
+            &[
+                portal.as_bytes(),
+                b"\0",
+                statement.as_bytes(),
+                b"\0",
+                &[0; 6],
+            ],
+        )
     }
 
     #[test]
@@ -524,7 +568,10 @@ mod tests {
         }
         // Extended protocol: the hint travels in the Parse message's SQL.
         let router = ReadRouter::default();
-        assert_eq!(router.route(&parse("s0", "/* pg_gateway:primary */ SELECT 1")), Route::Primary);
+        assert_eq!(
+            router.route(&parse("s0", "/* pg_gateway:primary */ SELECT 1")),
+            Route::Primary
+        );
         assert_eq!(router.route(&parse("s0", "SELECT 1")), Route::Replica);
     }
 
@@ -764,8 +811,8 @@ mod tests {
                 "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM t",
                 "SELECT t.update FROM t", // a write keyword used as a column name
                 "SELECT 1 AS insert",
-                "SELECT currval('s')",    // session state: only meaningful where nextval ran
-                "SELECT 1; SELECT 2",     // several statements
+                "SELECT currval('s')", // session state: only meaningful where nextval ran
+                "SELECT 1; SELECT 2",  // several statements
                 "SELECT 'a' -- fine\n; SELECT 'b'",
                 "SELECT \"unterminated FROM t",
                 "SELECT $tag$ unterminated",
@@ -778,7 +825,10 @@ mod tests {
     fn simple_query_frames_are_classified_by_their_sql() {
         let router = ReadRouter::default();
         assert_eq!(router.route(&query("SELECT 1")), Route::Replica);
-        assert_eq!(router.route(&query("INSERT INTO t VALUES (1)")), Route::Primary);
+        assert_eq!(
+            router.route(&query("INSERT INTO t VALUES (1)")),
+            Route::Primary
+        );
         // Not a query at all.
         assert_eq!(router.route(&message(b'S', &[])), Route::Primary);
         assert_eq!(router.route(&message(b'F', &[&[0; 4]])), Route::Primary);
@@ -802,7 +852,10 @@ mod tests {
         let write = parse("s1", "INSERT INTO t VALUES ($1)");
         assert_eq!(router.route(&write), Route::Primary);
         router.observe(&write, UpstreamTarget::Primary);
-        assert_eq!(router.route(&bind("", "s1")), Route::Pinned(UpstreamTarget::Primary));
+        assert_eq!(
+            router.route(&bind("", "s1")),
+            Route::Pinned(UpstreamTarget::Primary)
+        );
 
         // Unknown statement, unnamed statement, portal describe: primary.
         assert_eq!(router.route(&bind("", "missing")), Route::Primary);
@@ -819,7 +872,13 @@ mod tests {
     }
 
     fn status(index: usize, active: u32, has_idle: bool, in_backoff: bool) -> ReplicaStatus {
-        ReplicaStatus { index, in_backoff, healthy: true, active, has_idle }
+        ReplicaStatus {
+            index,
+            in_backoff,
+            healthy: true,
+            active,
+            has_idle,
+        }
     }
 
     #[test]
@@ -827,7 +886,10 @@ mod tests {
         let mut down = status(0, 0, true, false);
         down.healthy = false;
         assert_eq!(replica_order(&[down, status(1, 7, false, false)]), [r(1)]);
-        assert!(replica_order(&[down]).is_empty(), "no healthy replica: caller uses the primary");
+        assert!(
+            replica_order(&[down]).is_empty(),
+            "no healthy replica: caller uses the primary"
+        );
     }
 
     const fn r(i: usize) -> UpstreamTarget {
@@ -836,13 +898,21 @@ mod tests {
 
     #[test]
     fn fewest_active_queries_first() {
-        let replicas = [status(0, 5, true, false), status(1, 0, false, false), status(2, 2, true, false)];
+        let replicas = [
+            status(0, 5, true, false),
+            status(1, 0, false, false),
+            status(2, 2, true, false),
+        ];
         assert_eq!(replica_order(&replicas), [r(1), r(2), r(0)]);
     }
 
     #[test]
     fn ties_prefer_an_idle_connection_then_config_order() {
-        let replicas = [status(0, 1, false, false), status(1, 1, true, false), status(2, 1, false, false)];
+        let replicas = [
+            status(0, 1, false, false),
+            status(1, 1, true, false),
+            status(2, 1, false, false),
+        ];
         assert_eq!(replica_order(&replicas), [r(1), r(0), r(2)]);
         let cold = [status(0, 0, false, false), status(1, 0, false, false)];
         assert_eq!(replica_order(&cold), [r(0), r(1)]);

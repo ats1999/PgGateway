@@ -103,10 +103,7 @@ impl ClientConnection {
     }
 
     /// Bidirectional relay after startup/auth; returns the upstream socket for pool release.
-    pub async fn relay_with_upstream(
-        self,
-        upstream: TcpStream,
-    ) -> anyhow::Result<TcpStream> {
+    pub async fn relay_with_upstream(self, upstream: TcpStream) -> anyhow::Result<TcpStream> {
         let (client_read, client_write) = self.stream.into_split();
         let (server_read, server_write) = upstream.into_split();
 
@@ -156,7 +153,8 @@ fn md5_reply_matches(user: &str, password: &str, salt: [u8; 4], raw: &[u8]) -> b
     let Some(sent) = raw.get(5..).and_then(|body| body.strip_suffix(&[0])) else {
         return false;
     };
-    let expected = postgres_protocol::authentication::md5_hash(user.as_bytes(), password.as_bytes(), salt);
+    let expected =
+        postgres_protocol::authentication::md5_hash(user.as_bytes(), password.as_bytes(), salt);
     sent.len() == expected.len()
         && sent
             .iter()
@@ -200,13 +198,43 @@ mod tests {
     fn md5_reply_must_match_user_password_and_salt() {
         let salt = [9, 8, 7, 6];
         let good = postgres_protocol::authentication::md5_hash(b"svc", b"s3cret", salt);
-        assert!(md5_reply_matches("svc", "s3cret", salt, &password_frame(good.as_bytes())));
-        assert!(!md5_reply_matches("svc", "wrong", salt, &password_frame(good.as_bytes())));
-        assert!(!md5_reply_matches("other", "s3cret", salt, &password_frame(good.as_bytes())));
-        assert!(!md5_reply_matches("svc", "s3cret", [0, 0, 0, 0], &password_frame(good.as_bytes())));
+        assert!(md5_reply_matches(
+            "svc",
+            "s3cret",
+            salt,
+            &password_frame(good.as_bytes())
+        ));
+        assert!(!md5_reply_matches(
+            "svc",
+            "wrong",
+            salt,
+            &password_frame(good.as_bytes())
+        ));
+        assert!(!md5_reply_matches(
+            "other",
+            "s3cret",
+            salt,
+            &password_frame(good.as_bytes())
+        ));
+        assert!(!md5_reply_matches(
+            "svc",
+            "s3cret",
+            [0, 0, 0, 0],
+            &password_frame(good.as_bytes())
+        ));
         // A cleartext password is not accepted in place of the hash.
-        assert!(!md5_reply_matches("svc", "s3cret", salt, &password_frame(b"s3cret")));
-        assert!(!md5_reply_matches("svc", "s3cret", salt, &password_frame(b"")));
+        assert!(!md5_reply_matches(
+            "svc",
+            "s3cret",
+            salt,
+            &password_frame(b"s3cret")
+        ));
+        assert!(!md5_reply_matches(
+            "svc",
+            "s3cret",
+            salt,
+            &password_frame(b"")
+        ));
         assert!(!md5_reply_matches("svc", "s3cret", salt, b"p\0\0"));
     }
 }

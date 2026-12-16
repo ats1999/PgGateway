@@ -17,9 +17,17 @@ pub async fn rows_at(connection_string: &str, sql: &str) -> Result<Vec<Vec<Optio
         .context("connect to admin console")?;
     let task = tokio::spawn(connection);
     let mut out = Vec::new();
-    for message in client.simple_query(sql).await.with_context(|| format!("admin: {sql}"))? {
+    for message in client
+        .simple_query(sql)
+        .await
+        .with_context(|| format!("admin: {sql}"))?
+    {
         if let SimpleQueryMessage::Row(row) = message {
-            out.push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
+            out.push(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            );
         }
     }
     drop(client);
@@ -55,8 +63,14 @@ pub async fn pool_state_for(gateway: &TestGateway, user: Option<&str>) -> Result
 }
 
 /// Pool state on one instance: `target` is `primary` or `replica[<i>]`.
-pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &str) -> Result<PoolState> {
-    let user_filter = user.map(|u| format!(" AND user = '{u}'")).unwrap_or_default();
+pub async fn pool_state_at(
+    gateway: &TestGateway,
+    user: Option<&str>,
+    target: &str,
+) -> Result<PoolState> {
+    let user_filter = user
+        .map(|u| format!(" AND user = '{u}'"))
+        .unwrap_or_default();
     let rows = rows(
         gateway,
         &format!(
@@ -72,7 +86,11 @@ pub async fn pool_state_at(gateway: &TestGateway, user: Option<&str>, target: &s
         return Ok(PoolState::default());
     };
     let n = |i: usize| -> Result<i64> {
-        row[i].as_deref().unwrap_or("0").parse().context("numeric pool column")
+        row[i]
+            .as_deref()
+            .unwrap_or("0")
+            .parse()
+            .context("numeric pool column")
     };
     Ok(PoolState {
         active: n(0)?,
@@ -99,7 +117,10 @@ pub async fn client_states(gateway: &TestGateway) -> Result<Vec<String>> {
         "SELECT state FROM clients WHERE database = 'pg_gateway_test' ORDER BY state",
     )
     .await?;
-    Ok(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).collect())
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+        .collect())
 }
 
 /// One row of `SHOW REPLICAS` for `pg_gateway_test`.
@@ -123,7 +144,11 @@ pub async fn replicas(gateway: &TestGateway) -> Result<Vec<ReplicaRow>> {
     rows.into_iter()
         .map(|row| {
             let n = |i: usize| -> Result<i64> {
-                row[i].as_deref().unwrap_or("0").parse().context("numeric replicas column")
+                row[i]
+                    .as_deref()
+                    .unwrap_or("0")
+                    .parse()
+                    .context("numeric replicas column")
             };
             Ok(ReplicaRow {
                 replica: n(0)?,
@@ -159,7 +184,11 @@ pub async fn traffic(gateway: &TestGateway) -> Result<Vec<TrafficRow>> {
     rows.into_iter()
         .map(|row| {
             let n = |i: usize| -> Result<i64> {
-                row[i].as_deref().unwrap_or("0").parse().context("numeric traffic column")
+                row[i]
+                    .as_deref()
+                    .unwrap_or("0")
+                    .parse()
+                    .context("numeric traffic column")
             };
             Ok(TrafficRow {
                 scope: row[0].clone().unwrap_or_default(),

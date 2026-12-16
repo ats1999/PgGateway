@@ -105,9 +105,7 @@ pub async fn write_error_response(
     Ok(())
 }
 
-pub async fn write_auth_ok_and_ready(
-    writer: &mut (impl AsyncWrite + Unpin),
-) -> anyhow::Result<()> {
+pub async fn write_auth_ok_and_ready(writer: &mut (impl AsyncWrite + Unpin)) -> anyhow::Result<()> {
     let mut buf = Vec::new();
     // AuthenticationOk
     let auth_body = 0i32.to_be_bytes().to_vec();

@@ -68,7 +68,10 @@ impl ReplicaHealth {
             checks: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             read_retries: AtomicU64::new(0),
-            detail: Mutex::new(HealthDetail { last_error: None, since: Instant::now() }),
+            detail: Mutex::new(HealthDetail {
+                last_error: None,
+                since: Instant::now(),
+            }),
         }
     }
 
@@ -137,7 +140,10 @@ pub struct ProbeTarget {
 
 /// One health check, reusing `conn` when it is still open; on failure `conn` is cleared so the
 /// next check reconnects.
-pub async fn probe(target: &ProbeTarget, conn: &mut Option<ServerConnection>) -> anyhow::Result<()> {
+pub async fn probe(
+    target: &ProbeTarget,
+    conn: &mut Option<ServerConnection>,
+) -> anyhow::Result<()> {
     let result = tokio::time::timeout(HEALTH_CHECK_TIMEOUT, async {
         if conn.is_none() {
             let (server, _) = ServerConnection::connect_and_authenticate(
@@ -210,7 +216,12 @@ mod tests {
 
     fn error_frame(severity: &str, code: &str) -> Vec<u8> {
         let mut body = Vec::new();
-        for (tag, value) in [(b'S', severity), (b'V', severity), (b'C', code), (b'M', "x")] {
+        for (tag, value) in [
+            (b'S', severity),
+            (b'V', severity),
+            (b'C', code),
+            (b'M', "x"),
+        ] {
             body.push(tag);
             body.extend_from_slice(value.as_bytes());
             body.push(0);
@@ -241,17 +252,38 @@ mod tests {
         assert_eq!(snapshot.last_error.as_deref(), Some("login failed"));
         // The last error is kept after recovery, for diagnosis.
         health.check_passed();
-        assert_eq!(health.snapshot().last_error.as_deref(), Some("login failed"));
+        assert_eq!(
+            health.snapshot().last_error.as_deref(),
+            Some("login failed")
+        );
     }
 
     #[test]
     fn only_operational_fatals_are_retryable() {
-        assert!(is_retryable_failure(&error_frame("FATAL", "57P01")), "admin shutdown / terminate");
-        assert!(is_retryable_failure(&error_frame("FATAL", "57P02")), "crash shutdown");
-        assert!(is_retryable_failure(&error_frame("FATAL", "57P03")), "cannot connect now");
-        assert!(!is_retryable_failure(&error_frame("ERROR", "57P01")), "not fatal");
-        assert!(!is_retryable_failure(&error_frame("FATAL", "28P01")), "auth failure");
-        assert!(!is_retryable_failure(&error_frame("ERROR", "42P01")), "query error");
+        assert!(
+            is_retryable_failure(&error_frame("FATAL", "57P01")),
+            "admin shutdown / terminate"
+        );
+        assert!(
+            is_retryable_failure(&error_frame("FATAL", "57P02")),
+            "crash shutdown"
+        );
+        assert!(
+            is_retryable_failure(&error_frame("FATAL", "57P03")),
+            "cannot connect now"
+        );
+        assert!(
+            !is_retryable_failure(&error_frame("ERROR", "57P01")),
+            "not fatal"
+        );
+        assert!(
+            !is_retryable_failure(&error_frame("FATAL", "28P01")),
+            "auth failure"
+        );
+        assert!(
+            !is_retryable_failure(&error_frame("ERROR", "42P01")),
+            "query error"
+        );
         assert!(!is_retryable_failure(b"Z\0\0\0\x05I"));
         assert!(!is_retryable_failure(b""));
     }
@@ -285,7 +317,10 @@ mod tests {
         eventually(|| is_dead(&closed)).await;
 
         let (chatty, mut server) = pair().await;
-        server.write_all(&error_frame("FATAL", "57P01")).await.unwrap();
+        server
+            .write_all(&error_frame("FATAL", "57P01"))
+            .await
+            .unwrap();
         eventually(|| is_dead(&chatty)).await;
     }
 

@@ -34,9 +34,18 @@ impl GatewayClient {
     /// Run `sql` (simple protocol, so Postgres logs it verbatim as `statement: <sql>`).
     pub async fn run(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         let mut rows = Vec::new();
-        for message in self.client.simple_query(sql).await.with_context(|| format!("run `{sql}`"))? {
+        for message in self
+            .client
+            .simple_query(sql)
+            .await
+            .with_context(|| format!("run `{sql}`"))?
+        {
             if let SimpleQueryMessage::Row(row) = message {
-                rows.push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
+                rows.push(
+                    (0..row.len())
+                        .map(|i| row.get(i).map(str::to_string))
+                        .collect(),
+                );
             }
         }
         Ok(rows)

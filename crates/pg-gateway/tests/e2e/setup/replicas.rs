@@ -46,7 +46,9 @@ pub async fn on_every_instance(context: &TestContext, sql: &str) -> Result<()> {
         let direct = GatewayClient::connect_to(&instance.connection_string()).await?;
         // Separate statements: one multi-statement query is a single implicit transaction that
         // has already started read-only.
-        direct.run("SET default_transaction_read_only = off").await?;
+        direct
+            .run("SET default_transaction_read_only = off")
+            .await?;
         direct.run(sql).await?;
         direct.close().await;
     }
@@ -68,7 +70,13 @@ pub async fn instances_that_ran(context: &TestContext, sql: &str) -> Result<Vec<
     let deadline = Instant::now() + WAIT;
     loop {
         let mut found = Vec::new();
-        if context.postgres.statements().await?.iter().any(|s| s.sql == sql) {
+        if context
+            .postgres
+            .statements()
+            .await?
+            .iter()
+            .any(|s| s.sql == sql)
+        {
             found.push(PRIMARY.to_string());
         }
         for (i, replica) in context.replicas.iter().enumerate() {
@@ -96,7 +104,12 @@ pub async fn pool_at(context: &TestContext, target: &str) -> Result<PoolState> {
 /// replays elsewhere, so terminating it fails the query instead of failing it over.
 pub fn hold(client: GatewayClient, sql: &'static str) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let result = client.inner().query(sql, &[]).await.map(|_| ()).map_err(anyhow::Error::from);
+        let result = client
+            .inner()
+            .query(sql, &[])
+            .await
+            .map(|_| ())
+            .map_err(anyhow::Error::from);
         client.close().await;
         result
     })
@@ -137,11 +150,18 @@ pub async fn terminate_sleeping(connection_string: &str, prefix: &str) -> Result
 /// Wait until every instance in `expected` (`postgres`, `replica<i>`) has logged exactly `sql`
 /// (container logs arrive asynchronously, so a statement can show up on one instance before
 /// another). Returns all instances that ran it.
-pub async fn wait_until_ran_on(context: &TestContext, sql: &str, expected: &[&str]) -> Result<Vec<String>> {
+pub async fn wait_until_ran_on(
+    context: &TestContext,
+    sql: &str,
+    expected: &[&str],
+) -> Result<Vec<String>> {
     let deadline = Instant::now() + WAIT;
     loop {
         let ran = instances_that_ran(context, sql).await?;
-        if expected.iter().all(|instance| ran.iter().any(|r| r == instance)) {
+        if expected
+            .iter()
+            .all(|instance| ran.iter().any(|r| r == instance))
+        {
             return Ok(ran);
         }
         if Instant::now() > deadline {

@@ -34,25 +34,25 @@ mod pool;
 mod pool_config;
 mod read_routing;
 mod session_settings;
-mod traffic;
-mod statement_detector;
 mod startup_parse;
+mod statement_detector;
+mod traffic;
 
 pub use config::{
     DatabaseCluster, GatewayConfig, PoolMode, UpstreamEndpoint, UpstreamTarget, UserEntry,
+};
+pub use connection::{ClientConnection, ServerConnection, StartupIdentity};
+pub use gateway::{serve_connection, Gateway, MAINTENANCE_INTERVAL};
+pub use health::{HealthSnapshot, ReplicaHealth, HEALTH_CHECK_INTERVAL, HEALTH_CHECK_TIMEOUT};
+pub use pool::{
+    Checkout, CheckoutError, ConnectSlot, ConnectionState, PoolKey, PoolManager, PoolSnapshot,
+    PooledServerConnection, ReplicaHealthRow, UserDatabasePool,
 };
 pub use pool_config::{
     merge_with_sources, ConfigLayer, PoolSettings, ResolvedPoolSettings, SettingSource,
     DATABASE_SCOPED_SETTINGS,
 };
-pub use health::{HealthSnapshot, ReplicaHealth, HEALTH_CHECK_INTERVAL, HEALTH_CHECK_TIMEOUT};
 pub use read_routing::{classify, Route};
-pub use connection::{ClientConnection, ServerConnection, StartupIdentity};
-pub use gateway::{serve_connection, Gateway, MAINTENANCE_INTERVAL};
-pub use pool::{
-    Checkout, CheckoutError, ConnectSlot, ConnectionState, PoolKey, PoolManager, PoolSnapshot,
-    PooledServerConnection, ReplicaHealthRow, UserDatabasePool,
-};
 pub use startup_parse::{build_startup_packet, parse_startup_params};
 pub use statement_detector::{
     detect_statement_type, detect_transaction_status, StatementType, TransactionOp,

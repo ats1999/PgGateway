@@ -163,15 +163,15 @@ mod tests {
             detect_from_sql("ROLLBACK"),
             StatementType::TransactionControl(TransactionOp::Rollback)
         );
-        assert_eq!(
-            detect_from_sql("SAVEPOINT sp1"),
-            StatementType::Other
-        );
+        assert_eq!(detect_from_sql("SAVEPOINT sp1"), StatementType::Other);
         assert_eq!(
             detect_from_sql("RELEASE SAVEPOINT sp1"),
             StatementType::Other
         );
-        assert_eq!(detect_from_sql("SET work_mem = '256MB'"), StatementType::Other);
+        assert_eq!(
+            detect_from_sql("SET work_mem = '256MB'"),
+            StatementType::Other
+        );
         assert_eq!(
             detect_from_sql("CREATE TEMP TABLE t (id INT)"),
             StatementType::Other
@@ -180,7 +180,10 @@ mod tests {
             detect_from_sql("CREATE TEMPORARY TABLE t (id INT)"),
             StatementType::Other
         );
-        assert_eq!(detect_from_sql("SELECT * FROM users"), StatementType::SimpleQuery);
+        assert_eq!(
+            detect_from_sql("SELECT * FROM users"),
+            StatementType::SimpleQuery
+        );
         assert_eq!(
             detect_from_sql("INSERT INTO users VALUES (1)"),
             StatementType::SimpleQuery
@@ -189,7 +192,10 @@ mod tests {
             detect_from_sql("UPDATE users SET name = 'test'"),
             StatementType::SimpleQuery
         );
-        assert_eq!(detect_from_sql("DELETE FROM users"), StatementType::SimpleQuery);
+        assert_eq!(
+            detect_from_sql("DELETE FROM users"),
+            StatementType::SimpleQuery
+        );
     }
 
     #[test]
@@ -210,7 +216,10 @@ mod tests {
             detect_from_sql("begin"),
             StatementType::TransactionControl(TransactionOp::Begin)
         );
-        assert_eq!(detect_from_sql("select * from t"), StatementType::SimpleQuery);
+        assert_eq!(
+            detect_from_sql("select * from t"),
+            StatementType::SimpleQuery
+        );
     }
 
     #[test]

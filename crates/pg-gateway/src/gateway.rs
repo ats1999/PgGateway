@@ -22,8 +22,8 @@ use crate::pool_config::ResolvedPoolSettings;
 use crate::read_routing::{ReadRouter, Route};
 use crate::session_settings::{transition_sql, Settings, SettingsTracker};
 use crate::startup_parse::parse_startup_params;
-use crate::traffic::{rejection_reply, starts_unit, ClientTraffic, Traffic, Unit};
 use crate::statement_detector::{detect_transaction_status, TransactionStatus};
+use crate::traffic::{rejection_reply, starts_unit, ClientTraffic, Traffic, Unit};
 
 /// How often idle connections are reaped and `min_pool_size` is topped up.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -407,7 +407,9 @@ pub async fn serve_connection(
         &session.identity.user,
         &session.identity.database,
         session.limits.query_rate,
-        parse_startup_params(&session.identity.raw).get("application_name").cloned(),
+        parse_startup_params(&session.identity.raw)
+            .get("application_name")
+            .cloned(),
     );
 
     let first = until(
@@ -489,7 +491,15 @@ pub async fn serve_connection(
             };
             if traffic.enabled {
                 if let Err(message) = admit_unit(&session, &mut traffic, &tracker, &pending).await {
-                    if !reject_unit(&pending, &mut client_read, &mut client_frames, &mut client_write, &message).await? {
+                    if !reject_unit(
+                        &pending,
+                        &mut client_read,
+                        &mut client_frames,
+                        &mut client_write,
+                        &message,
+                    )
+                    .await?
+                    {
                         break 'session;
                     }
                     continue;
@@ -510,18 +520,19 @@ pub async fn serve_connection(
         let mut failed: Vec<UpstreamTarget> = Vec::new();
         outcome = loop {
             let wanted = tracker.enabled.then_some(&tracker.client);
-            let (target, upstream, next) = match routed_checkout(&session, route, &failed, wanted).await {
-                Ok(checked_out) => checked_out,
-                Err(error) => {
-                    let code = if error.is::<CheckoutError>() {
-                        sqlstate::PROTOCOL_VIOLATION
-                    } else {
-                        sqlstate::CANNOT_CONNECT_NOW
-                    };
-                    send_fatal(&mut client_write, code, &format!("{error:#}")).await;
-                    return Err(error);
-                }
-            };
+            let (target, upstream, next) =
+                match routed_checkout(&session, route, &failed, wanted).await {
+                    Ok(checked_out) => checked_out,
+                    Err(error) => {
+                        let code = if error.is::<CheckoutError>() {
+                            sqlstate::PROTOCOL_VIOLATION
+                        } else {
+                            sqlstate::CANNOT_CONNECT_NOW
+                        };
+                        send_fatal(&mut client_write, code, &format!("{error:#}")).await;
+                        return Err(error);
+                    }
+                };
             // Only a single simple-protocol query can be replayed as is.
             let retryable = route == Route::Replica
                 && target != UpstreamTarget::Primary
@@ -546,8 +557,10 @@ pub async fn serve_connection(
             match leg {
                 RelayOutcome::RetryElsewhere => {
                     if let UpstreamTarget::Replica(index) = target {
-                        if let Some(health) =
-                            session.gateway.pools.replica_health(&session.identity.database, index)
+                        if let Some(health) = session
+                            .gateway
+                            .pools
+                            .replica_health(&session.identity.database, index)
                         {
                             health.note_read_retry();
                         }
@@ -574,7 +587,12 @@ async fn first_checkout(
     // A new client has no settings yet: prefer a clean connection, else clear it.
     let no_settings = Settings::new();
     let wanted = track_settings.then_some(&no_settings);
-    let checkout = match session.gateway.pools.checkout_matching(&session.key, wanted).await {
+    let checkout = match session
+        .gateway
+        .pools
+        .checkout_matching(&session.key, wanted)
+        .await
+    {
         Ok(checkout) => checkout,
         Err(error) => {
             send_fatal(
@@ -693,7 +711,12 @@ async fn next_checkout(
         session.identity.database.clone(),
         target,
     );
-    let (stream, mut conn) = match session.gateway.pools.checkout_matching(&key, wanted).await? {
+    let (stream, mut conn) = match session
+        .gateway
+        .pools
+        .checkout_matching(&key, wanted)
+        .await?
+    {
         Checkout::Idle(mut conn) => {
             let stream = conn.take_stream();
             (stream, conn)
@@ -741,10 +764,9 @@ async fn apply_settings(
         return Ok(stream);
     };
     let mut server = ServerConnection::from_tcp(stream);
-    server
-        .prepare_for_reuse(&sql)
-        .await
-        .map_err(|error| anyhow::anyhow!("applying session settings (`{sql}`) failed: {error:?}"))?;
+    server.prepare_for_reuse(&sql).await.map_err(|error| {
+        anyhow::anyhow!("applying session settings (`{sql}`) failed: {error:?}")
+    })?;
     conn.settings = wanted.clone();
     conn.note_settings_applied();
     Ok(server.into_tcp())
@@ -961,8 +983,15 @@ async fn admit_unit(
         frame,
     };
     session.guard.set_state(ClientState::Waiting);
-    let deadline = session.limits.query_wait_timeout.map(|limit| Instant::now() + limit);
-    let result = session.gateway.traffic.admit(traffic, &unit, deadline).await;
+    let deadline = session
+        .limits
+        .query_wait_timeout
+        .map(|limit| Instant::now() + limit);
+    let result = session
+        .gateway
+        .traffic
+        .admit(traffic, &unit, deadline)
+        .await;
     if let Err(message) = &result {
         debug!(user = %session.identity.user, "{message}");
     }
@@ -1129,12 +1158,21 @@ mod tests {
     #[test]
     fn only_statement_mode_rejects_transaction_blocks() {
         use TransactionStatus::{FailedTransaction, Idle, InTransaction};
-        assert!(rejects_transaction_block(PoolMode::Statement, InTransaction));
-        assert!(rejects_transaction_block(PoolMode::Statement, FailedTransaction));
+        assert!(rejects_transaction_block(
+            PoolMode::Statement,
+            InTransaction
+        ));
+        assert!(rejects_transaction_block(
+            PoolMode::Statement,
+            FailedTransaction
+        ));
         assert!(!rejects_transaction_block(PoolMode::Statement, Idle));
         for mode in [PoolMode::Session, PoolMode::Transaction] {
             for status in [Idle, InTransaction, FailedTransaction] {
-                assert!(!rejects_transaction_block(mode, status), "{mode:?} {status:?}");
+                assert!(
+                    !rejects_transaction_block(mode, status),
+                    "{mode:?} {status:?}"
+                );
             }
         }
     }

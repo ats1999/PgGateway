@@ -138,7 +138,14 @@ impl AdminStore {
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        for table in ["databases", "pools", "clients", "pool_config", "replicas", "traffic"] {
+        for table in [
+            "databases",
+            "pools",
+            "clients",
+            "pool_config",
+            "replicas",
+            "traffic",
+        ] {
             tx.execute(&format!("DELETE FROM {table}"), [])?;
         }
 
@@ -148,7 +155,10 @@ impl AdminStore {
             }
             let pc = config.database_server_settings(name)?;
             let resolved = pc.resolve();
-            let current = db_totals.get(name).map(|t| t.current_connections).unwrap_or(0);
+            let current = db_totals
+                .get(name)
+                .map(|t| t.current_connections)
+                .unwrap_or(0);
             let current_clients = clients.iter().filter(|c| &c.database == name).count();
             tx.execute(
                 "INSERT INTO databases (
@@ -222,10 +232,12 @@ impl AdminStore {
                     opt_u32(settings.pool_size),
                     opt_u32(settings.min_pool_size),
                     opt_u32(settings.max_idle),
-                    opt_u32(config
-                        .database_server_settings(&snap.database)
-                        .ok()
-                        .and_then(|d| d.max_db_connections)),
+                    opt_u32(
+                        config
+                            .database_server_settings(&snap.database)
+                            .ok()
+                            .and_then(|d| d.max_db_connections)
+                    ),
                     server_idle_seconds(&settings),
                     snap.target.to_string(),
                     i64::from(snap.connecting_count),
@@ -319,10 +331,7 @@ impl AdminStore {
         Ok(())
     }
 
-    pub fn query(
-        &self,
-        sql: &str,
-    ) -> anyhow::Result<(Vec<ColumnMeta>, Vec<Vec<Option<String>>>)> {
+    pub fn query(&self, sql: &str) -> anyhow::Result<(Vec<ColumnMeta>, Vec<Vec<Option<String>>>)> {
         let sql = normalize_admin_sql(sql);
         if !is_read_only(&sql) {
             bail!("only read-only SQL is allowed on admin database");
@@ -440,7 +449,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             rows,
-            vec![vec![Some("42".into()), Some("1.5".into()), Some("x".into()), None]]
+            vec![vec![
+                Some("42".into()),
+                Some("1.5".into()),
+                Some("x".into()),
+                None
+            ]]
         );
     }
 

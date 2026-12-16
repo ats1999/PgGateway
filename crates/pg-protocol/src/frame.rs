@@ -79,10 +79,7 @@ async fn read_tagged_message(
     raw.extend_from_slice(&header);
     raw.resize(1 + len as usize, 0);
     if body_len > 0 {
-        reader
-            .read_exact(&mut raw[5..])
-            .await
-            .map_err(map_eof)?;
+        reader.read_exact(&mut raw[5..]).await.map_err(map_eof)?;
     }
     Ok(raw.freeze())
 }
