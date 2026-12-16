@@ -92,7 +92,29 @@ databases = {
 - **`transaction`**: a server connection only for the current transaction (or single autocommit statement), released on `ReadyForQuery` idle.
 - **`statement`**: released after every completed query. Transaction blocks are not allowed (as in PgBouncer): a client whose statement leaves a transaction open is disconnected with `transaction blocks not allowed in statement pooling mode`.
 
-In `transaction` and `statement` mode the gateway tracks each client's `SET`s and applies them on whichever server connection it gets, preferring one that already carries them ([SET tracking](docs/configuration.md#set-tracking)).
+#### SET tracking
+
+In `transaction` and `statement` mode PgGateway tracks supported session settings per client. It tokenizes simple-query SQL itself, then records a change only after PostgreSQL accepts it and returns to an idle `ReadyForQuery`. Before the client's next work runs on a connection, PgGateway prefers one with matching settings or applies the needed `SET`/`RESET` commands. PostgreSQL still parses and executes the original query normally; its `ParameterStatus` messages are not used to discover arbitrary setting changes. In `session` mode tracking is unnecessary because the client keeps one upstream connection.
+
+These forms are tracked when each is sent as **one simple-query statement**, outside a transaction block, and succeeds:
+
+- `SET application_name = 'api';`
+- `SET work_mem TO '16MB';`
+- `SET work_mem TO DEFAULT;` and `RESET work_mem;`
+- `RESET ALL;` and `DISCARD ALL;`
+- `SET TIME ZONE 'UTC';`, `SET NAMES 'UTF8';`, and `SET SCHEMA app;`
+
+Ordinary GUC names are supported, including custom dotted names such as `SET my_extension.option = 'value';`.
+
+These cases are **not followed**:
+
+- `SET LOCAL work_mem = '16MB';` is ignored because it expires with its transaction.
+- `SET application_name = 'api'; SELECT 1;` sent as one multi-statement query is untracked.
+- A `SET` inside `BEGIN`/`COMMIT` is untracked.
+- A `SET` sent through the extended protocol (for example, as a prepared statement) is untracked.
+- `SELECT set_config('application_name', 'api', false);`, `SET ROLE app;`, `SET SESSION AUTHORIZATION app;`, `SET TRANSACTION ...`, and `SET CONSTRAINTS ...` are untracked.
+
+When a change is untracked, PgGateway marks that upstream connection's state unknown and runs `DISCARD ALL` before returning it to the pool. That prevents the state from leaking to another client, but the setting will not follow this client to its next upstream connection. Details: [SET tracking](docs/configuration.md#set-tracking).
 
 ### Read/write split
 
